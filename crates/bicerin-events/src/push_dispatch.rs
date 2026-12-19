@@ -76,6 +76,8 @@ pub async fn dispatch(store: &Store, event: &EventRecord) {
             };
             if let Err(e) = bicerin_storage::push::enqueue_push(store, &record).await {
                 tracing::warn!(error = %e, user_id = %member.user_id, "failed to enqueue push notification");
+            } else {
+                crate::PUSH_DELIVERY.notify_one();
             }
         }
     }

@@ -239,7 +239,7 @@ mod pg {
     }
 
     pub async fn create_user(pool: &sqlx::PgPool, user: &UserRecord) -> StorageResult<()> {
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO users (user_id, localpart, password_hash, display_name, avatar_url, is_guest, is_deactivated, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id) DO NOTHING"
         )
@@ -253,6 +253,9 @@ mod pg {
         .bind(user.created_at)
         .execute(pool)
         .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Conflict("user already exists".to_string()));
+        }
         Ok(())
     }
 
@@ -446,7 +449,9 @@ mod mongo {
     pub async fn create_user(db: &Database, user: &UserRecord) -> StorageResult<()> {
         match users(db).insert_one(user).await {
             Ok(_) => Ok(()),
-            Err(e) if is_duplicate_key_error(&e) => Ok(()),
+            Err(e) if is_duplicate_key_error(&e) => {
+                Err(StorageError::Conflict("user already exists".to_string()))
+            }
             Err(e) => Err(e.into()),
         }
     }

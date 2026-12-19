@@ -49,6 +49,15 @@ pub async fn download_media(
     if let Ok(value) = HeaderValue::from_str(&record.mime_type) {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
+    // Uploads are untrusted: stop browsers from sniffing or running active content.
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'; script-src 'none'"),
+    );
     if let Some(name) = &record.upload_name {
         let sanitized = name.replace(['"', '\r', '\n'], "");
         if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{sanitized}\"")) {

@@ -33,6 +33,25 @@ pub fn validate_localpart(localpart: &str) -> BicerinResult<()> {
     Ok(())
 }
 
+/// Maps a user-insert failure, turning a unique-key race into `M_USER_IN_USE`.
+pub fn user_creation_error(error: bicerin_storage::db::StorageError) -> BicerinError {
+    match error {
+        bicerin_storage::db::StorageError::Conflict(_) => BicerinError::MatrixError {
+            errcode: "M_USER_IN_USE".to_string(),
+            error: "Desired user ID is already taken.".to_string(),
+        },
+        other => BicerinError::Internal(other.to_string()),
+    }
+}
+
+/// For idempotent ghost-user provisioning: an already-existing user is fine.
+pub fn ignore_user_exists(error: bicerin_storage::db::StorageError) -> BicerinResult<()> {
+    match error {
+        bicerin_storage::db::StorageError::Conflict(_) => Ok(()),
+        other => Err(BicerinError::Internal(other.to_string())),
+    }
+}
+
 pub fn generate_localpart() -> String {
     format!("guest{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
 }

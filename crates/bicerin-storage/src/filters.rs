@@ -144,6 +144,46 @@ pub async fn get_receipts_since(
     }
 }
 
+/// Rooms (among `room_ids`) with any receipt newer than `since`, in one query.
+pub async fn get_rooms_with_receipts_since(
+    store: &Store,
+    room_ids: &[String],
+    since: i64,
+) -> StorageResult<Vec<String>> {
+    if room_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    match store {
+        Store::Postgres(pool) => {
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT DISTINCT room_id FROM room_receipts WHERE stream_id>$1 AND room_id = ANY($2)",
+            )
+            .bind(since)
+            .bind(room_ids)
+            .fetch_all(pool)
+            .await?;
+            Ok(rows.into_iter().map(|(room_id,)| room_id).collect())
+        }
+        Store::Mongo(backend) => {
+            let values = backend
+                .database
+                .collection::<mongodb::bson::Document>("room_receipts")
+                .distinct(
+                    "room_id",
+                    mongodb::bson::doc! {"stream_id": {"$gt": since}, "room_id": {"$in": room_ids}},
+                )
+                .await?;
+            Ok(values
+                .into_iter()
+                .filter_map(|value| match value {
+                    mongodb::bson::Bson::String(room_id) => Some(room_id),
+                    _ => None,
+                })
+                .collect())
+        }
+    }
+}
+
 pub async fn get_latest_receipt(
     store: &Store,
     room_id: &str,

@@ -46,6 +46,19 @@ impl RoomService {
             .iter()
             .any(|s| s.event_type == "m.room.encryption");
 
+        if let Some(alias) = &params.room_alias_name {
+            if alias.is_empty()
+                || alias.len() > 200
+                || alias
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '#' | '!' | '@'))
+            {
+                return Err(bicerin_error::BicerinError::MatrixError {
+                    errcode: "M_INVALID_ROOM_STATE".to_string(),
+                    error: "Invalid room_alias_name".to_string(),
+                });
+            }
+        }
         let canonical_alias = match &params.room_alias_name {
             Some(local_alias) => Some(format!("#{}:{}", local_alias, server_name)),
             None => None,
@@ -368,8 +381,27 @@ impl RoomService {
         // join_rules/history_visibility/etc. `m.room.create` can't be
         // overridden this way.
         let mut depth = 6i64;
-        for state_event in params.initial_state {
-            if state_event.event_type == "m.room.create" {
+        let mut initial_state = Vec::new();
+        for (event_type, field, value) in [
+            ("m.room.name", "name", &params.name),
+            ("m.room.topic", "topic", &params.topic),
+        ] {
+            if let Some(value) = value {
+                initial_state.push(InitialStateEvent {
+                    event_type: event_type.to_string(),
+                    state_key: Some(String::new()),
+                    content: json!({ field: value }),
+                });
+            }
+        }
+        initial_state.extend(params.initial_state);
+        for state_event in initial_state {
+            // Membership must go through the membership endpoints so the
+            // members table and room state stay consistent.
+            if matches!(
+                state_event.event_type.as_str(),
+                "m.room.create" | "m.room.member"
+            ) {
                 continue;
             }
             let state_key = state_event.state_key.unwrap_or_default();

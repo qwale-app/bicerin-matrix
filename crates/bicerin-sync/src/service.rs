@@ -131,6 +131,59 @@ impl SyncService {
         }
     }
 
+    /// Joined rooms with new events, receipts, typing changes or room account
+    /// data since `since_position`; each costs one query regardless of room count.
+    async fn changed_rooms(
+        &self,
+        user_id: &str,
+        joined_rooms: &[String],
+        since_position: i64,
+    ) -> BicerinResult<std::collections::HashSet<String>> {
+        let internal = |e: bicerin_storage::db::StorageError| BicerinError::Internal(e.to_string());
+        let (with_events, with_receipts, with_account_data) = tokio::try_join!(
+            async {
+                bicerin_storage::sync::get_rooms_with_new_events(
+                    &self.store,
+                    user_id,
+                    joined_rooms,
+                    since_position,
+                )
+                .await
+                .map_err(internal)
+            },
+            async {
+                bicerin_storage::filters::get_rooms_with_receipts_since(
+                    &self.store,
+                    joined_rooms,
+                    since_position,
+                )
+                .await
+                .map_err(internal)
+            },
+            async {
+                bicerin_storage::client_data::get_rooms_with_account_data_since(
+                    &self.store,
+                    user_id,
+                    since_position,
+                )
+                .await
+                .map_err(internal)
+            },
+        )?;
+        let mut changed: std::collections::HashSet<String> = with_events
+            .into_iter()
+            .chain(with_receipts)
+            .chain(with_account_data)
+            .collect();
+        changed.extend(
+            joined_rooms
+                .iter()
+                .filter(|room_id| self.bus.has_typing_updates(std::slice::from_ref(room_id), since_position))
+                .cloned(),
+        );
+        Ok(changed)
+    }
+
     pub async fn sync(
         &self,
         user_id: &str,
@@ -157,6 +210,9 @@ impl SyncService {
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
         }
 
+        // Subscribe before reading state so wake-ups sent during the queries below aren't lost.
+        let mut early_rx = (timeout_ms > 0 && since.is_some()).then(|| self.bus.subscribe());
+
         let mut joined_rooms = bicerin_storage::rooms::get_joined_rooms(&self.store, user_id)
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
@@ -176,37 +232,14 @@ impl SyncService {
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-        let rooms_with_updates = bicerin_storage::sync::get_rooms_with_new_events(
-            &self.store,
-            user_id,
-            &joined_rooms,
-            since_position,
-        )
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        let mut changed_rooms = self
+            .changed_rooms(user_id, &joined_rooms, since_position)
+            .await?;
 
         let membership_update_exists = invited_memberships
             .iter()
             .chain(left_memberships.iter())
             .any(|membership| membership.stream_id > since_position);
-
-        let typing_update_exists = self.bus.has_typing_updates(&joined_rooms, since_position);
-        let mut receipt_update_exists = false;
-        for room_id in &joined_rooms {
-            if !bicerin_storage::filters::get_receipts_since(
-                &self.store,
-                room_id,
-                since_position,
-                i64::MAX,
-            )
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?
-            .is_empty()
-            {
-                receipt_update_exists = true;
-                break;
-            }
-        }
 
         let pending_to_device = bicerin_storage::client_data::get_pending_to_device_messages(
             &self.store,
@@ -216,15 +249,13 @@ impl SyncService {
         )
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
-        if rooms_with_updates.is_empty()
+        if changed_rooms.is_empty()
             && !membership_update_exists
-            && !typing_update_exists
-            && !receipt_update_exists
             && pending_to_device.is_empty()
             && timeout_ms > 0
             && since.is_some()
         {
-            let mut rx = self.bus.subscribe();
+            let mut rx = early_rx.take().unwrap_or_else(|| self.bus.subscribe());
             let wait = Duration::from_millis(timeout_ms.min(30_000));
 
             let _ = timeout(wait, async {
@@ -272,6 +303,9 @@ impl SyncService {
             )
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            changed_rooms = self
+                .changed_rooms(user_id, &joined_rooms, since_position)
+                .await?;
         }
 
         let current_position = bicerin_storage::sync::get_current_stream_position(&self.store)
@@ -356,6 +390,7 @@ impl SyncService {
             user_id,
             since_position,
             current_position,
+            since.is_some().then_some(&changed_rooms),
         ).await?;
 
         let timeline_limit = filter
@@ -377,7 +412,10 @@ impl SyncService {
                 continue;
             }
             let is_initial = since.is_none();
-
+            // An incremental sync only needs the rooms that actually changed.
+            if !is_initial && !changed_rooms.contains(room_id) {
+                continue;
+            }
             let events = bicerin_storage::events::get_events_in_room(
                 &self.store,
                 room_id,
@@ -392,7 +430,8 @@ impl SyncService {
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-            let mut timeline_events: Vec<_> = events
+            // `events` is newest-first; keep the newest `timeline_limit` new events.
+            let candidates: Vec<_> = events
                 .iter()
                 .rev()
                 .filter(|e| e.stream_id > since_position)
@@ -401,20 +440,24 @@ impl SyncService {
                         .and_then(|room| room.timeline.as_ref())
                         .is_none_or(|event_filter| matches_event_record(event, event_filter))
                 })
-                .map(|e| event_record_to_client_event(e))
                 .collect();
-            let has_more_filtered_events = timeline_events.len() > timeline_limit as usize;
-            timeline_events.truncate(timeline_limit as usize);
-            let timeline_events = timeline_events
-                .into_iter()
-                .map(|event| apply_event_fields(event, filter.as_ref()))
+            let has_more_filtered_events = candidates.len() > timeline_limit as usize;
+            let selected = &candidates[candidates.len().saturating_sub(timeline_limit as usize)..];
+            let prev_batch = Some(
+                selected
+                    .first()
+                    .map(|e| SyncToken::new(e.stream_id))
+                    .unwrap_or_else(|| SyncToken::new(current_position))
+                    .to_string(),
+            );
+            let timeline_events = selected
+                .iter()
+                .map(|e| apply_event_fields(event_record_to_client_event(e), filter.as_ref()))
                 .collect();
 
-            let limited = has_more_filtered_events || events.len() >= 500;
-            let prev_batch = events
-                .first()
-                .map(|e| SyncToken::new(e.stream_id).to_string());
-
+            let limited = has_more_filtered_events
+                || (events.len() >= 500
+                    && events.last().is_some_and(|e| e.stream_id > since_position));
             let mut state_events: Vec<_> = if is_initial {
                 bicerin_storage::rooms::get_full_room_state(&self.store, room_id)
                     .await
@@ -426,7 +469,7 @@ impl SyncService {
                 vec![]
             };
             if let Some(state_filter) = room_filter.and_then(|room| room.state.as_ref()) {
-                state_events.retain(|event| matches_state_event(&event, state_filter));
+                state_events.retain(|event| matches_state_event(event, state_filter));
                 if let Some(limit) = state_filter.limit {
                     state_events.truncate(limit.clamp(0, 500) as usize);
                 }
@@ -587,7 +630,11 @@ impl SyncService {
         }
 
         for membership in left_memberships {
-            if !room_filter.is_none_or(|room| room.include_leave.unwrap_or(true))
+            // Leaves are always reported incrementally; an initial sync only
+            // includes left rooms when the filter asks for them.
+            let include_leave = room_filter.and_then(|room| room.include_leave);
+            if (since.is_none() && !include_leave.unwrap_or(false))
+                || (since.is_some() && include_leave == Some(false))
                 || !room_is_included(&membership.room_id, room_filter)
             {
                 continue;
@@ -605,7 +652,7 @@ impl SyncService {
             )
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
-            let mut timeline_events: Vec<_> = events
+            let candidates: Vec<_> = events
                 .iter()
                 .rev()
                 .filter(|event| {
@@ -616,19 +663,25 @@ impl SyncService {
                         .and_then(|room| room.timeline.as_ref())
                         .is_none_or(|event_filter| matches_event_record(event, event_filter))
                 })
-                .map(event_record_to_client_event)
                 .collect();
-            let has_more_filtered_events = timeline_events.len() > timeline_limit as usize;
-            timeline_events.truncate(timeline_limit as usize);
-            let timeline_events = timeline_events
-                .into_iter()
-                .map(|event| apply_event_fields(event, filter.as_ref()))
+            let has_more_filtered_events = candidates.len() > timeline_limit as usize;
+            let selected = &candidates[candidates.len().saturating_sub(timeline_limit as usize)..];
+            let prev_batch = Some(
+                selected
+                    .first()
+                    .map(|e| SyncToken::new(e.stream_id))
+                    .unwrap_or_else(|| SyncToken::new(current_position))
+                    .to_string(),
+            );
+            let timeline_events = selected
+                .iter()
+                .map(|e| apply_event_fields(event_record_to_client_event(e), filter.as_ref()))
                 .collect();
-            let limited = has_more_filtered_events || events.len() >= 500;
-            let prev_batch = events
-                .first()
-                .map(|event| SyncToken::new(event.stream_id).to_string());
-
+            let limited = has_more_filtered_events
+                || (events.len() >= 500
+                    && events.last().is_some_and(|e| {
+                        e.stream_id > since_position && e.stream_id >= membership.stream_id
+                    }));
             leave_map.insert(
                 membership.room_id,
                 LeftRoomSync {
@@ -727,6 +780,9 @@ fn event_record_to_client_event(event: &bicerin_storage::events::EventRecord) ->
     });
     if let Some(sk) = &event.state_key {
         obj["state_key"] = serde_json::Value::String(sk.clone());
+    }
+    if let Some(redacts) = &event.redacts {
+        obj["redacts"] = serde_json::Value::String(redacts.clone());
     }
     if let Some(u) = &event.unsigned {
         obj["unsigned"] = u.clone();

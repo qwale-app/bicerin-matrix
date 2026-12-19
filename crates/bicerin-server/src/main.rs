@@ -75,16 +75,28 @@ async fn load_appservice_registrations(
     Ok(())
 }
 
+/// Outbound client for the delivery workers; the timeout keeps one hung
+/// endpoint from stalling every queued delivery behind it.
+fn delivery_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("failed to build delivery HTTP client")
+}
+
 /// Background loop that delivers queued application-service transactions
 /// (persisted by `bicerin_events::appservice_dispatch`) to each bridge's
 /// `/_matrix/app/v1/transactions/{txnId}` endpoint, retrying with capped
 /// exponential backoff on failure. Never blocks client requests.
 async fn run_appservice_delivery_worker(store: bicerin_storage::Store) {
-    let client = reqwest::Client::new();
+    let client = delivery_client();
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
 
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = bicerin_events::APPSERVICE_DELIVERY.notified() => {}
+        }
 
         let appservices = match bicerin_storage::appservice::list_appservices(&store).await {
             Ok(list) => list,
@@ -171,11 +183,14 @@ fn appservice_retry_backoff_secs(attempts: i32) -> u64 {
 /// retrying with the same capped exponential backoff as the appservice
 /// delivery worker. Never blocks client requests.
 async fn run_push_delivery_worker(store: bicerin_storage::Store) {
-    let client = reqwest::Client::new();
+    let client = delivery_client();
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
 
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = bicerin_events::PUSH_DELIVERY.notified() => {}
+        }
 
         let pending = match bicerin_storage::push::get_pending_pushes(&store, 20).await {
             Ok(pending) => pending,

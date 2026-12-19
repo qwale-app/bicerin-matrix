@@ -33,7 +33,10 @@ pub async fn ping_appservice(
 
     let url = format!("{}/_matrix/app/v1/ping", appservice.url.trim_end_matches('/'));
     let start = std::time::Instant::now();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
     let result = client
         .post(&url)
         .bearer_auth(&appservice.hs_token)

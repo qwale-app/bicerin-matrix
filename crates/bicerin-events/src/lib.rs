@@ -5,3 +5,9 @@ pub mod service;
 pub mod validation;
 
 pub use service::EventService;
+
+/// Wakes the application-service delivery worker as soon as a transaction is
+/// queued, instead of waiting for its polling interval.
+pub static APPSERVICE_DELIVERY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Same for the push-gateway delivery worker.
+pub static PUSH_DELIVERY: tokio::sync::Notify = tokio::sync::Notify::const_new();

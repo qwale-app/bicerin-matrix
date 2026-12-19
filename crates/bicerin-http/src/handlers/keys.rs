@@ -1048,7 +1048,7 @@ pub async fn keys_changes(
         ));
     }
     let updates = bicerin_sync::device_lists::get_device_list_updates(
-        &state.pool, &user.user_id, from, to,
+        &state.pool, &user.user_id, from, to, None,
     ).await?;
     Ok(Json(json!({
         "changed": updates.changed,

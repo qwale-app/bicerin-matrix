@@ -86,6 +86,10 @@ pub fn router(state: AppState) -> Router {
             put(handlers::rooms::send_event),
         )
         .route(
+            "/v3/rooms/:roomId/redact/:eventId/:txnId",
+            put(handlers::rooms::redact_event),
+        )
+        .route(
             "/v3/rooms/:roomId/state",
             get(handlers::rooms::get_room_state),
         )
@@ -232,7 +236,11 @@ pub fn router(state: AppState) -> Router {
             "/v3/download/:serverName/:mediaId",
             get(handlers::media::download_media),
         )
-        .route("/v3/config", get(handlers::media::media_config));
+        .route("/v3/config", get(handlers::media::media_config))
+        // axum's default 2 MiB body cap would otherwise override `max_upload_size`.
+        .layer(axum::extract::DefaultBodyLimit::max(
+            usize::try_from(state.max_upload_size).unwrap_or(usize::MAX),
+        ));
 
     Router::new()
         .route(

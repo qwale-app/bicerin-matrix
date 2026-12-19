@@ -44,6 +44,31 @@ pub async fn get_event(store: &Store, event_id: &str) -> StorageResult<EventReco
     }
 }
 
+/// Strips a redacted event's content in place, as the Matrix spec requires
+/// once a redaction has been accepted.
+pub async fn redact_event_content(store: &Store, event_id: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("UPDATE events SET content = '{}'::jsonb WHERE event_id = $1")
+                .bind(event_id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("events")
+                .update_one(
+                    mongodb::bson::doc! { "event_id": event_id },
+                    mongodb::bson::doc! { "$set": { "content": mongodb::bson::doc! {} } },
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
 pub async fn count_unread_messages(
     store: &Store,
     room_id: &str,

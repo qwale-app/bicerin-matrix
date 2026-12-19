@@ -107,7 +107,7 @@ mod pg {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT DISTINCT room_id FROM events WHERE stream_id > $1 AND room_id IN ({}) LIMIT 100",
+            "SELECT DISTINCT room_id FROM events WHERE stream_id > $1 AND room_id IN ({})",
             placeholders
         );
         let mut q = sqlx::query_as::<_, (String,)>(&sql).bind(since_stream_id);
@@ -184,7 +184,6 @@ mod mongo {
                     None
                 }
             })
-            .take(100)
             .collect())
     }
 }

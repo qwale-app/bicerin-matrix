@@ -19,6 +19,7 @@ impl AuthService {
         let token_cache = Cache::builder()
             .max_capacity(100_000)
             .time_to_live(Duration::from_secs(5 * 60))
+            .support_invalidation_closures()
             .build();
 
         Self {
@@ -124,12 +125,31 @@ impl AuthService {
             },
         )
         .await
-        .map_err(|e| bicerin_error::BicerinError::Internal(e.to_string()))?;
+        .or_else(|error| match error {
+            bicerin_storage::db::StorageError::Conflict(_) => Ok(()),
+            other => Err(bicerin_error::BicerinError::Internal(other.to_string())),
+        })?;
 
         Ok(())
     }
 
     pub async fn invalidate_token(&self, token: &str) {
         self.token_cache.invalidate(token).await;
+    }
+
+    /// Drops every cached token for a user (logout-all, deactivation).
+    pub fn invalidate_user_tokens(&self, user_id: &str) {
+        let user_id = user_id.to_string();
+        let _ = self
+            .token_cache
+            .invalidate_entries_if(move |_, (cached_user, _)| *cached_user == user_id);
+    }
+
+    /// Drops every cached token for one device (device deletion).
+    pub fn invalidate_device_tokens(&self, user_id: &str, device_id: &str) {
+        let (user_id, device_id) = (user_id.to_string(), device_id.to_string());
+        let _ = self.token_cache.invalidate_entries_if(move |_, (u, d)| {
+            *u == user_id && *d == device_id
+        });
     }
 }

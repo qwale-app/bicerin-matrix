@@ -30,12 +30,14 @@ impl EventService {
             return Err(BicerinError::Forbidden);
         }
 
-        let room = bicerin_storage::rooms::get_room(&self.store, room_id)
-            .await
-            .map_err(|_| BicerinError::NotFound)?;
-
-        let power_levels =
-            bicerin_rooms::powerlevels::load_power_levels(&self.store, room_id).await?;
+        let (room, power_levels) = tokio::try_join!(
+            async {
+                bicerin_storage::rooms::get_room(&self.store, room_id)
+                    .await
+                    .map_err(|_| BicerinError::NotFound)
+            },
+            bicerin_rooms::powerlevels::load_power_levels(&self.store, room_id),
+        )?;
         if !bicerin_rooms::powerlevels::check_send_event(&power_levels, sender, event_type) {
             return Err(BicerinError::Forbidden);
         }
@@ -73,10 +75,98 @@ impl EventService {
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
         crate::relations::index_relations(&self.store, &event).await;
-        crate::appservice_dispatch::dispatch(&self.store, &self.server_name, &event).await;
-        crate::push_dispatch::dispatch(&self.store, &event).await;
+        // Bridge and push fan-out must not delay the sender's response.
+        let (store, server_name, fanout_event) =
+            (self.store.clone(), self.server_name.clone(), event);
+        tokio::spawn(async move {
+            crate::appservice_dispatch::dispatch(&store, &server_name, &fanout_event).await;
+            crate::push_dispatch::dispatch(&store, &fanout_event).await;
+        });
 
         tracing::debug!(event_id = %event_id, room_id = %room_id, event_type = %event_type, stream_id = stream_id, "event persisted");
+
+        Ok((event_id, stream_id))
+    }
+
+    pub async fn redact_event(
+        &self,
+        room_id: &str,
+        sender: &str,
+        target_event_id: &str,
+        reason: Option<&str>,
+    ) -> BicerinResult<(String, i64)> {
+        crate::validation::validate_room_id(room_id)?;
+        let member = bicerin_storage::rooms::get_room_member(&self.store, room_id, sender)
+            .await
+            .map_err(|_| BicerinError::Forbidden)?;
+        if member.membership != "join" {
+            return Err(BicerinError::Forbidden);
+        }
+
+        let target = bicerin_storage::events::get_event(&self.store, target_event_id)
+            .await
+            .map_err(|_| BicerinError::NotFound)?;
+        if target.room_id != room_id || target.event_type == "m.room.create" {
+            return Err(BicerinError::NotFound);
+        }
+
+        // Anyone may redact their own events; others need the room's `redact` level.
+        if target.sender != sender {
+            let power_levels =
+                bicerin_rooms::powerlevels::load_power_levels(&self.store, room_id).await?;
+            let required = power_levels
+                .get("redact")
+                .and_then(Value::as_i64)
+                .unwrap_or(50);
+            if !bicerin_rooms::powerlevels::check_power_level(&power_levels, sender, required) {
+                return Err(BicerinError::Forbidden);
+            }
+        }
+
+        let room = bicerin_storage::rooms::get_room(&self.store, room_id)
+            .await
+            .map_err(|_| BicerinError::NotFound)?;
+        let stream_id = bicerin_storage::events::get_next_stream_id(&self.store)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        let event_id = format!(
+            "${}:{}",
+            uuid::Uuid::new_v4().to_string().replace('-', ""),
+            self.server_name
+        );
+        let content = match reason {
+            Some(reason) if !reason.is_empty() => serde_json::json!({ "reason": reason }),
+            _ => serde_json::json!({}),
+        };
+        let event = EventRecord {
+            event_id: event_id.clone(),
+            room_id: room_id.to_string(),
+            sender: sender.to_string(),
+            stream_id,
+            origin_server_ts: chrono::Utc::now().timestamp_millis(),
+            event_type: "m.room.redaction".to_string(),
+            state_key: None,
+            room_version: room.room_version,
+            content,
+            unsigned: None,
+            redacts: Some(target_event_id.to_string()),
+            depth: 0,
+            auth_events: vec![],
+            prev_events: vec![],
+            created_at: chrono::Utc::now(),
+        };
+
+        bicerin_storage::events::insert_event(&self.store, &event)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        bicerin_storage::events::redact_event_content(&self.store, target_event_id)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+
+        let (store, server_name) = (self.store.clone(), self.server_name.clone());
+        tokio::spawn(async move {
+            crate::appservice_dispatch::dispatch(&store, &server_name, &event).await;
+        });
 
         Ok((event_id, stream_id))
     }
@@ -92,13 +182,13 @@ impl EventService {
         crate::validation::validate_room_id(room_id)?;
         crate::validation::validate_event_type(event_type)?;
         crate::validation::validate_event_content(&content)?;
-        if event_type == "m.room.member" {
+        if event_type == "m.room.member" || event_type == "m.room.create" {
             return Err(BicerinError::BadRequest(
-                "membership changes must use the room membership endpoints".into(),
+                "membership changes must use the room membership endpoints; m.room.create is immutable".into(),
             ));
         }
         crate::validation::validate_state_key_sender(sender, state_key)?;
-        if event_type == "m.room.encryption" && state_key != "" {
+        if event_type == "m.room.encryption" && !state_key.is_empty() {
             return Err(BicerinError::BadRequest(
                 "m.room.encryption must use an empty state key".into(),
             ));

@@ -39,15 +39,30 @@ async fn run_socket(
 
     loop {
         tokio::select! {
-            update = updates.recv() => match update {
-                Ok(update) if update_is_relevant(&update, &user.user_id, &room_ids) => {
+            update = updates.recv() => {
+                let should_sync = match update {
+                    Ok(update) if update_is_relevant(&update, &user.user_id, &room_ids) => true,
+                    // Invites, kicks and bans arrive for rooms we aren't joined to.
+                    Ok(update) if update.user_id.is_none() && !update.room_id.is_empty() => {
+                        bicerin_storage::rooms::get_room_member(
+                            &state.pool,
+                            &update.room_id,
+                            &user.user_id,
+                        )
+                        .await
+                        .is_ok_and(|member| member.stream_id == update.stream_id)
+                    }
+                    Ok(_) => false,
+                    // Missed notifications: resync rather than stall.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                if should_sync {
                     if !send_sync(&mut socket, &state, &user, &mut since).await {
                         return;
                     }
                     room_ids = joined_room_ids(&state, &user.user_id).await;
                 }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             },
             message = socket.recv() => match message {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,

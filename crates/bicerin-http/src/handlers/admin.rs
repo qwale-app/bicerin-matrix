@@ -46,6 +46,7 @@ pub async fn deactivate_user(
     bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user_id)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    state.auth.invalidate_user_tokens(&user_id);
     Ok(Json(json!({})))
 }
 
@@ -115,7 +116,12 @@ pub async fn shared_secret_register(
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
     mac.update(message.as_bytes());
     let expected = hex::encode(mac.finalize().into_bytes());
-    if expected.as_bytes() != body.mac.to_lowercase().as_bytes() {
+    use subtle::ConstantTimeEq;
+    if !bool::from(
+        expected
+            .as_bytes()
+            .ct_eq(body.mac.to_lowercase().as_bytes()),
+    ) {
         return Err(BicerinError::Forbidden);
     }
 
@@ -146,7 +152,7 @@ pub async fn shared_secret_register(
         },
     )
     .await
-    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    .map_err(crate::util::user_creation_error)?;
 
     Ok(Json(json!({ "user_id": user_id })))
 }

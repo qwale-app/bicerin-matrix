@@ -250,6 +250,42 @@ async fn moderate_member(
     Ok(Json(json!({})))
 }
 
+/// Allows reading a room's content only to joined members, or to anyone if
+/// the room's history visibility is `world_readable`.
+async fn require_room_read_access(
+    state: &AppState,
+    room_id: &str,
+    user_id: &str,
+) -> BicerinResult<()> {
+    if let Ok(member) = bicerin_storage::rooms::get_room_member(&state.pool, room_id, user_id).await
+    {
+        if member.membership == "join" {
+            return Ok(());
+        }
+    }
+    let world_readable = bicerin_storage::rooms::get_room_state(
+        &state.pool,
+        room_id,
+        "m.room.history_visibility",
+        "",
+    )
+    .await
+    .ok()
+    .and_then(|record| {
+        record
+            .content
+            .get("history_visibility")
+            .and_then(Value::as_str)
+            .map(|v| v == "world_readable")
+    })
+    .unwrap_or(false);
+    if world_readable {
+        Ok(())
+    } else {
+        Err(BicerinError::Forbidden)
+    }
+}
+
 async fn dispatch_persisted_appservice_event(state: &AppState, event_id: &str) {
     match bicerin_storage::events::get_event(&state.pool, event_id).await {
         Ok(event) => {
@@ -309,6 +345,58 @@ pub async fn send_event(
     Ok(Json(result))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct RedactBody {
+    pub reason: Option<String>,
+}
+
+/// `PUT /rooms/{roomId}/redact/{eventId}/{txnId}`: used for unsending
+/// messages and removing reactions.
+pub async fn redact_event(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path((room_id, event_id, txn_id)): Path<(String, String, String)>,
+    body: Option<Json<RedactBody>>,
+) -> BicerinResult<Json<Value>> {
+    let endpoint = format!("redact:{}:{}", room_id, event_id);
+    if let Some(existing) = bicerin_storage::transactions::get_transaction(
+        &state.pool,
+        &user.user_id,
+        &user.device_id,
+        &txn_id,
+        &endpoint,
+    )
+    .await
+    .map_err(|e| BicerinError::Internal(e.to_string()))?
+    {
+        return Ok(Json(existing.result));
+    }
+
+    let reason = body.and_then(|Json(body)| body.reason);
+    let (redaction_id, stream_id) = state
+        .events
+        .redact_event(&room_id, &user.user_id, &event_id, reason.as_deref())
+        .await?;
+    let result = json!({ "event_id": redaction_id });
+    if let Err(e) = bicerin_storage::transactions::record_transaction(
+        &state.pool,
+        &bicerin_storage::transactions::TransactionRecord {
+            user_id: user.user_id.clone(),
+            device_id: user.device_id.clone(),
+            txn_id,
+            endpoint,
+            result: result.clone(),
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "failed to record redaction transaction");
+    }
+    state.sync_bus.notify(room_id, stream_id);
+    Ok(Json(result))
+}
+
 pub async fn put_state_event(
     user: AuthUser,
     State(state): State<AppState>,
@@ -339,9 +427,11 @@ pub async fn put_state_event_no_key(
 }
 
 pub async fn get_room_state(
+    user: AuthUser,
     State(state): State<AppState>,
     Path(room_id): Path<String>,
 ) -> BicerinResult<Json<Value>> {
+    require_room_read_access(&state, &room_id, &user.user_id).await?;
     let events = state.rooms.get_state(&room_id).await?;
     Ok(Json(json!(events
         .into_iter()
@@ -350,9 +440,11 @@ pub async fn get_room_state(
 }
 
 pub async fn get_state_event(
+    user: AuthUser,
     State(state): State<AppState>,
     Path((room_id, event_type, state_key)): Path<(String, String, String)>,
 ) -> BicerinResult<Json<Value>> {
+    require_room_read_access(&state, &room_id, &user.user_id).await?;
     let record = state
         .rooms
         .get_state_event(&room_id, &event_type, &state_key)
@@ -361,16 +453,24 @@ pub async fn get_state_event(
 }
 
 pub async fn get_state_event_no_key(
+    user: AuthUser,
     State(state): State<AppState>,
     Path((room_id, event_type)): Path<(String, String)>,
 ) -> BicerinResult<Json<Value>> {
-    get_state_event(State(state), Path((room_id, event_type, String::new()))).await
+    get_state_event(
+        user,
+        State(state),
+        Path((room_id, event_type, String::new())),
+    )
+    .await
 }
 
 pub async fn get_members(
+    user: AuthUser,
     State(state): State<AppState>,
     Path(room_id): Path<String>,
 ) -> BicerinResult<Json<Value>> {
+    require_room_read_access(&state, &room_id, &user.user_id).await?;
     let members = bicerin_storage::rooms::get_room_members(&state.pool, &room_id)
         .await
         .map_err(|_| BicerinError::NotFound)?;
@@ -409,15 +509,24 @@ fn default_dir() -> String {
 }
 
 pub async fn get_messages(
+    user: AuthUser,
     State(state): State<AppState>,
     Path(room_id): Path<String>,
     Query(query): Query<MessagesQuery>,
 ) -> BicerinResult<Json<Value>> {
-    let from = query
-        .from
-        .as_deref()
-        .and_then(bicerin_sync::token::SyncToken::parse)
-        .map(|t| t.position());
+    require_room_read_access(&state, &room_id, &user.user_id).await?;
+    if query.dir != "b" && query.dir != "f" {
+        return Err(BicerinError::BadRequest("dir must be \"b\" or \"f\"".to_string()));
+    }
+    let from = match query.from.as_deref() {
+        Some(token) => Some(
+            bicerin_sync::token::SyncToken::parse(token)
+                .ok_or_else(|| BicerinError::BadRequest("invalid from token".to_string()))?
+                .position(),
+        ),
+        None if query.dir == "f" => Some(0),
+        None => None,
+    };
     let limit = query.limit.unwrap_or(10).clamp(1, 100);
 
     let (events, end) = state
@@ -441,7 +550,7 @@ pub async fn get_messages(
 }
 
 fn event_to_client_event(event: &bicerin_storage::events::EventRecord) -> Value {
-    json!({
+    let mut value = json!({
         "event_id": event.event_id,
         "room_id": event.room_id,
         "sender": event.sender,
@@ -449,7 +558,11 @@ fn event_to_client_event(event: &bicerin_storage::events::EventRecord) -> Value 
         "state_key": event.state_key,
         "origin_server_ts": event.origin_server_ts,
         "content": event.content,
-    })
+    });
+    if let Some(redacts) = &event.redacts {
+        value["redacts"] = Value::String(redacts.clone());
+    }
+    value
 }
 
 fn state_to_client_event(state: bicerin_storage::rooms::RoomStateRecord) -> Value {
@@ -584,6 +697,25 @@ pub async fn get_public_rooms(
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
     let mut chunk = Vec::with_capacity(rooms.len());
     for room in &rooms {
+        let state_field = |event_type: &'static str, field: &'static str, fallback: &Option<String>| {
+            let pool = state.pool.clone();
+            let room_id = room.room_id.clone();
+            let fallback = fallback.clone();
+            async move {
+                match bicerin_storage::rooms::get_room_state(&pool, &room_id, event_type, "").await {
+                    Ok(record) => record
+                        .content
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    Err(_) => fallback,
+                }
+            }
+        };
+        let name = state_field("m.room.name", "name", &room.name).await;
+        let topic = state_field("m.room.topic", "topic", &room.topic).await;
+        let canonical_alias =
+            state_field("m.room.canonical_alias", "alias", &room.canonical_alias).await;
         let members = bicerin_storage::rooms::get_room_members_by_membership(
             &state.pool,
             &room.room_id,
@@ -593,9 +725,9 @@ pub async fn get_public_rooms(
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
         chunk.push(json!({
             "room_id": room.room_id,
-            "name": room.name,
-            "topic": room.topic,
-            "canonical_alias": room.canonical_alias,
+            "name": name,
+            "topic": topic,
+            "canonical_alias": canonical_alias,
             "num_joined_members": members.len(),
             "world_readable": false,
             "guest_can_join": false,
@@ -613,11 +745,12 @@ pub struct ContextQuery {
 }
 
 pub async fn get_context(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path((room_id, event_id)): Path<(String, String)>,
     Query(query): Query<ContextQuery>,
 ) -> BicerinResult<Json<Value>> {
+    require_room_read_access(&state, &room_id, &user.user_id).await?;
     let event = bicerin_storage::events::get_event(&state.pool, &event_id)
         .await
         .map_err(|_| BicerinError::NotFound)?;
@@ -669,10 +802,19 @@ pub async fn get_context(
 
 async fn relations_chunk(
     state: &AppState,
+    user_id: &str,
+    room_id: &str,
     event_id: &str,
     rel_type: Option<&str>,
     event_type: Option<&str>,
 ) -> BicerinResult<Vec<Value>> {
+    require_room_read_access(state, room_id, user_id).await?;
+    let parent = bicerin_storage::events::get_event(&state.pool, event_id)
+        .await
+        .map_err(|_| BicerinError::NotFound)?;
+    if parent.room_id != room_id {
+        return Err(BicerinError::NotFound);
+    }
     let relations = bicerin_storage::events::get_event_relations(&state.pool, event_id, rel_type)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
@@ -681,7 +823,7 @@ async fn relations_chunk(
         if let Ok(child) =
             bicerin_storage::events::get_event(&state.pool, &relation.child_event_id).await
         {
-            if event_type.is_none_or(|t| t == child.event_type) {
+            if child.room_id == room_id && event_type.is_none_or(|t| t == child.event_type) {
                 chunk.push(event_to_client_event(&child));
             }
         }
@@ -691,28 +833,44 @@ async fn relations_chunk(
 }
 
 pub async fn get_relations(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
-    Path((_room_id, event_id)): Path<(String, String)>,
+    Path((room_id, event_id)): Path<(String, String)>,
 ) -> BicerinResult<Json<Value>> {
-    let chunk = relations_chunk(&state, &event_id, None, None).await?;
+    let chunk = relations_chunk(&state, &user.user_id, &room_id, &event_id, None, None).await?;
     Ok(Json(json!({ "chunk": chunk })))
 }
 
 pub async fn get_relations_by_type(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
-    Path((_room_id, event_id, rel_type)): Path<(String, String, String)>,
+    Path((room_id, event_id, rel_type)): Path<(String, String, String)>,
 ) -> BicerinResult<Json<Value>> {
-    let chunk = relations_chunk(&state, &event_id, Some(&rel_type), None).await?;
+    let chunk = relations_chunk(
+        &state,
+        &user.user_id,
+        &room_id,
+        &event_id,
+        Some(&rel_type),
+        None,
+    )
+    .await?;
     Ok(Json(json!({ "chunk": chunk })))
 }
 
 pub async fn get_relations_by_type_and_event_type(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
-    Path((_room_id, event_id, rel_type, event_type)): Path<(String, String, String, String)>,
+    Path((room_id, event_id, rel_type, event_type)): Path<(String, String, String, String)>,
 ) -> BicerinResult<Json<Value>> {
-    let chunk = relations_chunk(&state, &event_id, Some(&rel_type), Some(&event_type)).await?;
+    let chunk = relations_chunk(
+        &state,
+        &user.user_id,
+        &room_id,
+        &event_id,
+        Some(&rel_type),
+        Some(&event_type),
+    )
+    .await?;
     Ok(Json(json!({ "chunk": chunk })))
 }

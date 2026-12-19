@@ -65,6 +65,8 @@ pub async fn dispatch(store: &Store, server_name: &str, event: &EventRecord) {
             bicerin_storage::appservice::create_appservice_transaction(store, &record).await
         {
             tracing::warn!(error = %e, appservice_id = %appservice.id, "failed to enqueue appservice transaction");
+        } else {
+            crate::APPSERVICE_DELIVERY.notify_one();
         }
     }
 }
@@ -80,6 +82,9 @@ fn event_to_as_json(event: &EventRecord) -> serde_json::Value {
     });
     if let Some(state_key) = &event.state_key {
         obj["state_key"] = serde_json::Value::String(state_key.clone());
+    }
+    if let Some(redacts) = &event.redacts {
+        obj["redacts"] = serde_json::Value::String(redacts.clone());
     }
     obj
 }

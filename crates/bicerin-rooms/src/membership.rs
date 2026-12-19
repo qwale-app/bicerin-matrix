@@ -391,12 +391,32 @@ impl RoomService {
         if sender.membership != "join" {
             return Err(BicerinError::Forbidden);
         }
-        let target = bicerin_storage::rooms::get_room_member(&self.store, room_id, target_user_id)
-            .await
-            .map_err(|_| BicerinError::NotFound)?;
+        let target = match bicerin_storage::rooms::get_room_member(
+            &self.store,
+            room_id,
+            target_user_id,
+        )
+        .await
+        {
+            Ok(target) => target,
+            // Users can be banned pre-emptively, even if they never joined.
+            Err(StorageError::NotFound) if membership == "ban" => RoomMemberRecord {
+                room_id: room_id.to_string(),
+                user_id: target_user_id.to_string(),
+                membership: "leave".to_string(),
+                display_name: None,
+                avatar_url: None,
+                sender: sender_id.to_string(),
+                event_id: String::new(),
+                stream_id,
+                updated_at: chrono::Utc::now(),
+            },
+            Err(StorageError::NotFound) => return Err(BicerinError::NotFound),
+            Err(error) => return Err(BicerinError::Internal(error.to_string())),
+        };
         match (power_field, target.membership.as_str(), membership) {
             ("kick", "join" | "invite", "leave") => {}
-            ("ban", "join" | "invite", "ban") => {}
+            ("ban", "join" | "invite" | "leave", "ban") => {}
             ("ban", "ban", "leave") => {}
             _ => return Err(BicerinError::Forbidden),
         }

@@ -168,7 +168,7 @@ async fn login_as_appservice(
             },
         )
         .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        .or_else(ignore_user_exists)?;
     }
 
     let (access_token, device_id) = issue_session(
@@ -202,7 +202,7 @@ pub async fn logout_all(
     bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user.user_id)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    state.auth.invalidate_token(&user.access_token).await;
+    state.auth.invalidate_user_tokens(&user.user_id);
     Ok(Json(json!({})))
 }
 
@@ -345,7 +345,7 @@ pub async fn register(
         },
     )
     .await
-    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    .map_err(user_creation_error)?;
 
     if body.inhibit_login {
         return Ok(Json(json!({ "user_id": user_id })));
@@ -422,7 +422,7 @@ async fn register_as_appservice(
             },
         )
         .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        .or_else(ignore_user_exists)?;
     }
 
     if body.inhibit_login {
@@ -681,6 +681,9 @@ pub async fn delete_device(
     bicerin_storage::users::delete_device(&state.pool, &user.user_id, &device_id)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    state
+        .auth
+        .invalidate_device_tokens(&user.user_id, &device_id);
     Ok(Json(json!({})))
 }
 

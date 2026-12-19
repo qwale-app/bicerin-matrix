@@ -6,10 +6,6 @@ impl SyncToken {
         Self(position)
     }
 
-    pub fn to_string(&self) -> String {
-        format!("s{}", self.0)
-    }
-
     pub fn parse(s: &str) -> Option<Self> {
         let token = s.strip_prefix('s')?;
         let position = match token.split_once('~') {

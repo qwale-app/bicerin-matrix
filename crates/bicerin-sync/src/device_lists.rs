@@ -17,6 +17,7 @@ pub async fn get_device_list_updates(
     user_id: &str,
     from: i64,
     to: i64,
+    fast_path_rooms: Option<&HashSet<String>>,
 ) -> BicerinResult<DeviceListUpdates> {
     let changes = bicerin_storage::cross_signing::get_device_changes(store, from, to)
         .await
@@ -27,6 +28,42 @@ pub async fn get_device_list_updates(
     let left_rooms = bicerin_storage::rooms::get_room_members_by_user_membership(store, user_id, "leave")
         .await
         .map_err(internal)?;
+
+    // Most syncs carry only plain messages: when no device keys changed and no
+    // membership/encryption event landed in the changed rooms, nothing can
+    // have changed for device lists, so skip the per-room scan below.
+    if let Some(rooms) = fast_path_rooms {
+        let left_in_range = left_rooms
+            .iter()
+            .any(|membership| membership.stream_id > from && membership.stream_id <= to);
+        if changes.is_empty() && !left_in_range {
+            let mut relevant = false;
+            for room_id in rooms.iter().filter(|room_id| joined_rooms.contains(room_id)) {
+                let events = bicerin_storage::events::get_events_in_room(
+                    store,
+                    room_id,
+                    to.saturating_add(1),
+                    500,
+                    "b",
+                )
+                .await
+                .map_err(internal)?;
+                let truncated = events.len() >= 500 && events.last().is_some_and(|e| e.stream_id > from);
+                if truncated
+                    || events.iter().any(|event| {
+                        event.stream_id > from
+                            && matches!(event.event_type.as_str(), "m.room.member" | "m.room.encryption")
+                    })
+                {
+                    relevant = true;
+                    break;
+                }
+            }
+            if !relevant {
+                return Ok(DeviceListUpdates::default());
+            }
+        }
+    }
 
     let mut shared_users = HashSet::new();
     let mut changed_candidates = HashSet::new();

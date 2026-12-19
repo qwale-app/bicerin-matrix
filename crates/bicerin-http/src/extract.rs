@@ -73,7 +73,8 @@ impl FromRequestParts<AppState> for AdminAuth {
             return Err(BicerinError::NotFound);
         };
         let provided = extract_token(parts).ok_or(BicerinError::Unauthorized)?;
-        if provided != expected {
+        use subtle::ConstantTimeEq;
+        if !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
             return Err(BicerinError::Unauthorized);
         }
         Ok(AdminAuth)

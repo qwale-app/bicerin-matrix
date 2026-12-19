@@ -62,6 +62,47 @@ pub async fn get_account_data_since(
     }
 }
 
+/// Rooms for which the user's room-scoped account data changed after `since`.
+pub async fn get_rooms_with_account_data_since(
+    store: &Store,
+    user_id: &str,
+    since: i64,
+) -> StorageResult<Vec<String>> {
+    match store {
+        Store::Postgres(pool) => {
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT DISTINCT room_id FROM account_data WHERE user_id=$1 AND room_id<>'' AND stream_id>$2",
+            )
+            .bind(user_id)
+            .bind(since)
+            .fetch_all(pool)
+            .await?;
+            Ok(rows.into_iter().map(|(room_id,)| room_id).collect())
+        }
+        Store::Mongo(backend) => {
+            let values = backend
+                .database
+                .collection::<mongodb::bson::Document>("account_data")
+                .distinct(
+                    "room_id",
+                    mongodb::bson::doc! {
+                        "user_id": user_id,
+                        "room_id": {"$ne": ""},
+                        "stream_id": {"$gt": since},
+                    },
+                )
+                .await?;
+            Ok(values
+                .into_iter()
+                .filter_map(|value| match value {
+                    mongodb::bson::Bson::String(room_id) => Some(room_id),
+                    _ => None,
+                })
+                .collect())
+        }
+    }
+}
+
 pub async fn insert_to_device_message(
     store: &Store,
     record: &ToDeviceMessageRecord,
