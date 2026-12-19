@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
             get(handlers::auth::register_available),
         )
         .route("/v3/account/whoami", get(handlers::auth::whoami))
+        .route("/v3/account/password", post(handlers::auth::change_password))
         .route("/v3/profile/:userId", get(handlers::auth::get_profile))
         .route(
             "/v3/profile/:userId/displayname",

@@ -467,6 +467,59 @@ pub async fn register_available(
     Ok(Json(json!({ "available": true })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordBody {
+    pub new_password: String,
+    pub auth: Option<PasswordAuth>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasswordAuth {
+    pub password: Option<String>,
+}
+
+/// `POST /account/password`. The current password is required in `auth` even though the
+/// request is already authenticated, so a stolen access token (or an appservice acting
+/// for the user) can't take over the account. All of the user's sessions are signed out.
+pub async fn change_password(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<ChangePasswordBody>,
+) -> BicerinResult<Json<Value>> {
+    if body.new_password.len() < 8 || body.new_password.len() > 256 {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_WEAK_PASSWORD".to_string(),
+            error: "Password must be between 8 and 256 characters".to_string(),
+        });
+    }
+    let current = body
+        .auth
+        .and_then(|auth| auth.password)
+        .ok_or(BicerinError::Forbidden)?;
+
+    let record = bicerin_storage::users::get_user(&state.pool, &user.user_id)
+        .await
+        .map_err(|_| BicerinError::Forbidden)?;
+    let hash = record
+        .password_hash
+        .as_deref()
+        .ok_or(BicerinError::Forbidden)?;
+    if !bicerin_auth::password::verify_password(&current, hash) {
+        return Err(BicerinError::Forbidden);
+    }
+
+    let new_hash = bicerin_auth::password::hash_password(&body.new_password)
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::update_password_hash(&state.pool, &user.user_id, &new_hash)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user.user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    state.auth.invalidate_user_tokens(&user.user_id);
+    Ok(Json(json!({})))
+}
+
 pub async fn whoami(user: AuthUser, State(state): State<AppState>) -> BicerinResult<Json<Value>> {
     let record = bicerin_storage::users::get_user(&state.pool, &user.user_id)
         .await

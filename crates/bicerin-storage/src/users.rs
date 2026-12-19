@@ -141,6 +141,30 @@ pub async fn update_display_name(
     }
 }
 
+pub async fn update_password_hash(store: &Store, user_id: &str, password_hash: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("UPDATE users SET password_hash = $2 WHERE user_id = $1")
+                .bind(user_id)
+                .bind(password_hash)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("users")
+                .update_one(
+                    mongodb::bson::doc! { "user_id": user_id },
+                    mongodb::bson::doc! { "$set": { "password_hash": password_hash } },
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
 pub async fn update_avatar_url(
     store: &Store,
     user_id: &str,
