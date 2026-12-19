@@ -69,6 +69,31 @@ pub async fn download_media(
     Ok(response)
 }
 
+/// Authenticated media download (`/_matrix/client/v1/media/download`), which current bridges and clients use.
+pub async fn download_media_authenticated(
+    _user: AuthUser,
+    state: State<AppState>,
+    Path((server_name, media_id)): Path<(String, String)>,
+) -> BicerinResult<Response> {
+    download_media(state, Path((server_name, media_id))).await
+}
+
+pub async fn download_media_authenticated_named(
+    _user: AuthUser,
+    state: State<AppState>,
+    Path((server_name, media_id, _file_name)): Path<(String, String, String)>,
+) -> BicerinResult<Response> {
+    download_media(state, Path((server_name, media_id))).await
+}
+
+/// Thumbnails are served as the original file; clients scale it themselves.
+pub async fn thumbnail_media_authenticated(
+    _user: AuthUser,
+    state: State<AppState>,
+    Path((server_name, media_id)): Path<(String, String)>,
+) -> BicerinResult<Response> {
+    download_media(state, Path((server_name, media_id))).await
+}
 pub async fn media_config(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "m.upload.size": state.max_upload_size }))
 }

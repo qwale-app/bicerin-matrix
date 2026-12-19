@@ -43,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v3/account/whoami", get(handlers::auth::whoami))
         .route("/v3/account/password", post(handlers::auth::change_password))
+        .route("/v3/account/deactivate", post(handlers::auth::deactivate_account))
         .route("/v3/profile/:userId", get(handlers::auth::get_profile))
         .route(
             "/v3/profile/:userId/displayname",
@@ -117,6 +118,18 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v3/capabilities", get(handlers::auth::get_capabilities))
         .route("/v1/media/config", get(handlers::media::media_config_authenticated))
+        .route(
+            "/v1/media/download/:serverName/:mediaId",
+            get(handlers::media::download_media_authenticated),
+        )
+        .route(
+            "/v1/media/download/:serverName/:mediaId/:fileName",
+            get(handlers::media::download_media_authenticated_named),
+        )
+        .route(
+            "/v1/media/thumbnail/:serverName/:mediaId",
+            get(handlers::media::thumbnail_media_authenticated),
+        )
         .route(
             "/v3/rooms/:roomId/context/:eventId",
             get(handlers::rooms::get_context),

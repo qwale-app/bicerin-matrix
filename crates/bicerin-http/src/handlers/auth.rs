@@ -531,6 +531,41 @@ pub async fn change_password(
     Ok(Json(json!({})))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeactivateBody {
+    pub auth: Option<PasswordAuth>,
+}
+
+/// `POST /account/deactivate`. Requires the current password; signs out every session and blocks future logins.
+pub async fn deactivate_account(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<DeactivateBody>,
+) -> BicerinResult<Json<Value>> {
+    let current = body
+        .auth
+        .and_then(|auth| auth.password)
+        .ok_or(BicerinError::Forbidden)?;
+    let record = bicerin_storage::users::get_user(&state.pool, &user.user_id)
+        .await
+        .map_err(|_| BicerinError::Forbidden)?;
+    let hash = record
+        .password_hash
+        .as_deref()
+        .ok_or(BicerinError::Forbidden)?;
+    if !bicerin_auth::password::verify_password(&current, hash) {
+        return Err(BicerinError::Forbidden);
+    }
+
+    bicerin_storage::users::set_user_deactivated(&state.pool, &user.user_id, true)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user.user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    state.auth.invalidate_user_tokens(&user.user_id);
+    Ok(Json(json!({ "id_server_unbind_result": "no-support" })))
+}
 pub async fn whoami(user: AuthUser, State(state): State<AppState>) -> BicerinResult<Json<Value>> {
     let record = bicerin_storage::users::get_user(&state.pool, &user.user_id)
         .await
