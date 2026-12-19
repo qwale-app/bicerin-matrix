@@ -465,6 +465,29 @@ pub async fn get_state_event_no_key(
     .await
 }
 
+/// `GET /rooms/{roomId}/joined_members`: used by bridges after accepting an invite to decide
+/// whether a room is a DM, so without it they leave the room immediately.
+pub async fn get_joined_members(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+) -> BicerinResult<Json<Value>> {
+    require_room_read_access(&state, &room_id, &user.user_id).await?;
+    let members = bicerin_storage::rooms::get_room_members_by_membership(&state.pool, &room_id, "join")
+        .await
+        .map_err(|_| BicerinError::NotFound)?;
+    let joined: serde_json::Map<String, Value> = members
+        .into_iter()
+        .map(|member| {
+            (
+                member.user_id,
+                json!({ "display_name": member.display_name, "avatar_url": member.avatar_url }),
+            )
+        })
+        .collect();
+    Ok(Json(json!({ "joined": joined })))
+}
+
 pub async fn get_members(
     user: AuthUser,
     State(state): State<AppState>,

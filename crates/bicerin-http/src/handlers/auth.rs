@@ -27,6 +27,17 @@ pub async fn well_known_client(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+pub async fn get_capabilities() -> Json<Value> {
+    Json(json!({
+        "capabilities": {
+            "m.change_password": { "enabled": true },
+            "m.room_versions": { "default": "10", "available": { "10": "stable" } },
+            "m.set_displayname": { "enabled": true },
+            "m.set_avatar_url": { "enabled": true }
+        }
+    }))
+}
+
 pub async fn get_login_flows() -> Json<Value> {
     Json(
         json!({ "flows": [ { "type": "m.login.password" }, { "type": "m.login.application_service" } ] }),

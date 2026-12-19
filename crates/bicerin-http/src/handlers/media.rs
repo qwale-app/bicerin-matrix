@@ -72,3 +72,8 @@ pub async fn download_media(
 pub async fn media_config(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "m.upload.size": state.max_upload_size }))
 }
+
+/// `/_matrix/client/v1/media/config`: the authenticated-media location of the same limit.
+pub async fn media_config_authenticated(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "m.upload.size": state.max_upload_size }))
+}

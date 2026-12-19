@@ -112,6 +112,12 @@ pub fn router(state: AppState) -> Router {
             get(handlers::rooms::get_members),
         )
         .route(
+            "/v3/rooms/:roomId/joined_members",
+            get(handlers::rooms::get_joined_members),
+        )
+        .route("/v3/capabilities", get(handlers::auth::get_capabilities))
+        .route("/v1/media/config", get(handlers::media::media_config_authenticated))
+        .route(
             "/v3/rooms/:roomId/context/:eventId",
             get(handlers::rooms::get_context),
         )
