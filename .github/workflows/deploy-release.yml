@@ -49,6 +49,8 @@ jobs:
         run: cargo test --workspace --locked -- --include-ignored
 
       - name: Build release binary
+        env:
+          BICERIN_VERSION: ${{ env.RELEASE_TAG }}
         run: cargo build --locked --release -p bicerin-server
 
       - name: Validate release tag

@@ -269,6 +269,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/_matrix/key/v2/server", get(server_keys::get_server_key))
         .route("/_bicerin/metrics", get(metrics::get_metrics))
+        .route("/_bicerin/health", get(handlers::admin::health))
         .route("/_bicerin/ws", get(handlers::websocket::sync_socket))
         .route("/_bicerin/admin/stats", get(handlers::admin::get_stats))
         .route("/_bicerin/admin/users", get(handlers::admin::list_users))

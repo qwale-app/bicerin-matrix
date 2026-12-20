@@ -1,11 +1,35 @@
 use crate::{extract::AdminAuth, state::AppState};
 use axum::{
     extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use bicerin_error::{BicerinError, BicerinResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+/// The server version: the release tag when built by the deploy workflow (`BICERIN_VERSION`), else the crate version.
+pub const VERSION: &str = match option_env!("BICERIN_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// Unauthenticated liveness/version check (`/_bicerin/health`): 200 with the version when the datastore answers,
+/// 503 when it doesn't.
+pub async fn health(State(state): State<AppState>) -> Response {
+    match bicerin_storage::events::get_current_stream_position(&state.pool).await {
+        Ok(_) => Json(json!({ "status": "ok", "version": VERSION })).into_response(),
+        Err(error) => {
+            tracing::warn!(error = %error, "health check: datastore unavailable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unhealthy", "version": VERSION })),
+            )
+                .into_response()
+        }
+    }
+}
 
 pub async fn get_stats(_admin: AdminAuth, State(state): State<AppState>) -> BicerinResult<Json<Value>> {
     let users = bicerin_storage::users::count_users(&state.pool)
