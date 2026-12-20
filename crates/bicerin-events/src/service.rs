@@ -5,13 +5,28 @@ use serde_json::Value;
 pub struct EventService {
     pub store: bicerin_storage::Store,
     pub server_name: String,
+    /// When set, non-state events older than this are not stored (see `[retention]`).
+    pub max_event_age_ms: Option<i64>,
 }
 
 impl EventService {
     pub fn new(store: bicerin_storage::Store, server_name: String) -> Self {
-        Self { store, server_name }
+        Self {
+            store,
+            server_name,
+            max_event_age_ms: None,
+        }
     }
 
+    /// Enables the optional age limit: events older than `max_event_age_ms` are accepted but discarded.
+    pub fn with_max_event_age_ms(mut self, max_event_age_ms: Option<i64>) -> Self {
+        self.max_event_age_ms = max_event_age_ms;
+        self
+    }
+
+    /// Sends a message event. `timestamp_ms` is the application-service "timestamp massaging" value: when given
+    /// (and not in the future) it becomes the event's `origin_server_ts`, which lets bridges backfill history with
+    /// the original send times.
     pub async fn send_event(
         &self,
         room_id: &str,
@@ -19,6 +34,7 @@ impl EventService {
         event_type: &str,
         content: Value,
         _txn_id: Option<&str>,
+        timestamp_ms: Option<i64>,
     ) -> BicerinResult<(String, i64)> {
         crate::validation::validate_room_id(room_id)?;
         crate::validation::validate_event_type(event_type)?;
@@ -42,22 +58,36 @@ impl EventService {
             return Err(BicerinError::Forbidden);
         }
 
-        let stream_id = bicerin_storage::events::get_next_stream_id(&self.store)
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let origin_server_ts = timestamp_ms.map_or(now_ms, |ts| ts.clamp(0, now_ms));
         let event_id = format!(
             "${}:{}",
             uuid::Uuid::new_v4().to_string().replace('-', ""),
             self.server_name
         );
 
+        // Retention: history older than the configured age is acknowledged but not stored, so a bridge's backfill
+        // of old messages doesn't fill the database.
+        if let Some(max_age) = self.max_event_age_ms {
+            if origin_server_ts < now_ms - max_age {
+                let stream_id = bicerin_storage::events::get_current_stream_position(&self.store)
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+                tracing::debug!(room_id = %room_id, event_type = %event_type, "dropped event older than the retention window");
+                return Ok((event_id, stream_id));
+            }
+        }
+
+        let stream_id = bicerin_storage::events::get_next_stream_id(&self.store)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+
         let event = EventRecord {
             event_id: event_id.clone(),
             room_id: room_id.to_string(),
             sender: sender.to_string(),
             stream_id,
-            origin_server_ts: chrono::Utc::now().timestamp_millis(),
+            origin_server_ts,
             event_type: event_type.to_string(),
             state_key: None,
             room_version: room.room_version,

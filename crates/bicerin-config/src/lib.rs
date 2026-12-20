@@ -14,6 +14,68 @@ pub struct BicerinConfig {
     pub rate_limiting: RateLimitConfig,
     #[serde(default)]
     pub admin: AdminConfig,
+    #[serde(default)]
+    pub retention: RetentionConfig,
+}
+
+/// Optional limit on how old stored events may be. Everything is kept by
+/// default; set `max_event_age_days` to drop older non-state events (messages,
+/// reactions, ...) as they arrive and to purge them periodically. Room state
+/// is never removed. Useful for bridge-focused deployments that only care
+/// about recent history, and harmless to leave unset elsewhere.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct RetentionConfig {
+    /// Maximum age of a stored non-state event in days; `None` disables retention.
+    #[serde(default)]
+    pub max_event_age_days: Option<u32>,
+    /// How often the retention job runs, in minutes.
+    #[serde(default = "default_purge_interval_minutes")]
+    pub purge_interval_minutes: u64,
+    /// Delete rooms nobody is in, and rooms that have no messages and no regular (non-application-service) user.
+    #[serde(default)]
+    pub prune_empty_rooms: bool,
+    /// Rooms younger than this many hours are never pruned as empty (a bridge may still be setting them up).
+    #[serde(default = "default_empty_room_grace_hours")]
+    pub empty_room_grace_hours: u64,
+    /// Delete rooms whose last activity (newest message, or creation if none) is older than this many days.
+    #[serde(default)]
+    pub prune_inactive_rooms_days: Option<u32>,
+}
+
+fn default_purge_interval_minutes() -> u64 {
+    60
+}
+
+fn default_empty_room_grace_hours() -> u64 {
+    24
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            max_event_age_days: None,
+            purge_interval_minutes: default_purge_interval_minutes(),
+            prune_empty_rooms: false,
+            empty_room_grace_hours: default_empty_room_grace_hours(),
+            prune_inactive_rooms_days: None,
+        }
+    }
+}
+
+impl RetentionConfig {
+    /// The retention window in milliseconds, when retention is enabled.
+    pub fn max_event_age_ms(&self) -> Option<i64> {
+        self.max_event_age_days
+            .filter(|days| *days > 0)
+            .map(|days| i64::from(days) * 24 * 60 * 60 * 1000)
+    }
+
+    /// True when the background job has anything to do.
+    pub fn is_enabled(&self) -> bool {
+        self.max_event_age_ms().is_some()
+            || self.prune_empty_rooms
+            || self.prune_inactive_rooms_days.is_some_and(|days| days > 0)
+    }
 }
 
 /// Admin API (`/_bicerin/admin/*`) configuration. The whole admin API is
@@ -150,6 +212,7 @@ impl Default for BicerinConfig {
             appservices: AppserviceConfig::default(),
             rate_limiting: RateLimitConfig::default(),
             admin: AdminConfig::default(),
+            retention: RetentionConfig::default(),
         }
     }
 }
@@ -194,6 +257,29 @@ mod tests {
         assert!(!config.database.is_mongo());
         assert_eq!(config.matrix.default_room_version, "10");
         assert!(!config.matrix.registration_enabled);
+    }
+
+    #[test]
+    fn retention_is_off_by_default_and_converts_days_to_milliseconds() {
+        use super::RetentionConfig;
+        assert_eq!(BicerinConfig::default().retention.max_event_age_ms(), None);
+        let on = RetentionConfig {
+            max_event_age_days: Some(2),
+            ..RetentionConfig::default()
+        };
+        assert_eq!(on.max_event_age_ms(), Some(2 * 24 * 60 * 60 * 1000));
+        assert!(on.is_enabled());
+        assert!(!RetentionConfig::default().is_enabled());
+        let rooms_only = RetentionConfig {
+            prune_empty_rooms: true,
+            ..RetentionConfig::default()
+        };
+        assert!(rooms_only.is_enabled());
+        let zero = RetentionConfig {
+            max_event_age_days: Some(0),
+            ..RetentionConfig::default()
+        };
+        assert_eq!(zero.max_event_age_ms(), None);
     }
 
     #[test]

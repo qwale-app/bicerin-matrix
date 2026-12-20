@@ -277,6 +277,10 @@ pub fn router(state: AppState) -> Router {
             post(handlers::admin::deactivate_user),
         )
         .route(
+            "/_bicerin/admin/rooms/:roomId",
+            axum::routing::delete(handlers::admin::delete_room),
+        )
+        .route(
             "/_bicerin/admin/register/nonce",
             get(handlers::admin::registration_nonce),
         )

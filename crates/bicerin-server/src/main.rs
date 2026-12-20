@@ -308,10 +308,11 @@ async fn main() -> anyhow::Result<()> {
         config.server.server_name.clone(),
     ));
     let rooms = Arc::new(bicerin_rooms::RoomService::new(store.clone()));
-    let events = Arc::new(bicerin_events::EventService::new(
-        store.clone(),
-        config.server.server_name.clone(),
-    ));
+    let max_event_age_ms = config.retention.max_event_age_ms();
+    let events = Arc::new(
+        bicerin_events::EventService::new(store.clone(), config.server.server_name.clone())
+            .with_max_event_age_ms(max_event_age_ms),
+    );
     let sync_bus = Arc::new(bicerin_sync::subscriptions::SyncBus::new(4096));
     let sync = Arc::new(bicerin_sync::SyncService::new(
         store.clone(),
@@ -334,6 +335,14 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::spawn(run_appservice_delivery_worker(store.clone()));
     tokio::spawn(run_push_delivery_worker(store.clone()));
+    if config.retention.is_enabled() {
+        tracing::info!(retention = ?config.retention, "retention enabled");
+        tokio::spawn(bicerin_events::retention::run_loop(
+            store.clone(),
+            config.server.server_name.clone(),
+            config.retention.clone(),
+        ));
+    }
 
     let rate_limiter = Arc::new(bicerin_http::ratelimit::RateLimiter::new(
         config.rate_limiting.enabled,

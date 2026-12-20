@@ -134,6 +134,23 @@ guest_access_enabled = false
 enabled = true
 general_per_minute = 300
 sensitive_per_minute = 10
+
+# Optional: keep only recent history. Omit this section to keep everything.
+# Messages, reactions and other non-state events older than this are dropped
+# when they arrive (e.g. a bridge backfilling old chats) and purged from time
+# to time. Room state is never removed. Bridges that pass the original send
+# time (`?ts=`, application-service timestamp massaging) are limited by their
+# real message age.
+# [retention]
+# max_event_age_days = 183            # drop messages/reactions older than this
+# prune_empty_rooms = true            # delete rooms nobody is in, or with no messages and no regular user
+# empty_room_grace_hours = 24         # ...but never rooms younger than this
+# prune_inactive_rooms_days = 365     # delete rooms with no activity for this long
+# purge_interval_minutes = 60
+#
+# Pruned rooms are removed completely. A bridge that still references one has to recreate it.
+# Operators and integrations can also delete a single room:
+#   DELETE /_bicerin/admin/rooms/<room_id>   (Authorization: Bearer <admin.api_token>)
 EOF
 sudo chown root:bicerin /etc/bicerin/bicerin.toml
 sudo chmod 0640 /etc/bicerin/bicerin.toml

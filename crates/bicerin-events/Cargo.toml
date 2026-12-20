@@ -15,6 +15,7 @@ async-trait = { workspace = true }
 sqlx = { workspace = true }
 
 bicerin-types = { path = "../bicerin-types" }
+bicerin-config = { path = "../bicerin-config" }
 bicerin-error = { path = "../bicerin-error" }
 bicerin-storage = { path = "../bicerin-storage" }
 bicerin-rooms = { path = "../bicerin-rooms" }

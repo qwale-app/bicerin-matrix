@@ -193,6 +193,18 @@ pub async fn get_current_stream_position(store: &Store) -> StorageResult<i64> {
     }
 }
 
+/// Deletes non-state events (messages, reactions, ...) whose `origin_server_ts`
+/// is before `cutoff_ts` (milliseconds), along with their relation rows. Room
+/// state is never touched. Returns how many events were removed.
+pub async fn delete_non_state_events_older_than(store: &Store, cutoff_ts: i64) -> StorageResult<u64> {
+    match store {
+        Store::Postgres(pool) => pg::delete_non_state_events_older_than(pool, cutoff_ts).await,
+        Store::Mongo(backend) => {
+            mongo::delete_non_state_events_older_than(&backend.database, cutoff_ts).await
+        }
+    }
+}
+
 pub async fn insert_event_relation(store: &Store, rel: &EventRelationRecord) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => pg::insert_event_relation(pool, rel).await,
@@ -461,6 +473,23 @@ mod pg {
         };
         Ok(relations)
     }
+
+    pub async fn delete_non_state_events_older_than(
+        pool: &sqlx::PgPool,
+        cutoff_ts: i64,
+    ) -> StorageResult<u64> {
+        sqlx::query(
+            "DELETE FROM event_relations WHERE child_event_id IN (SELECT event_id FROM events WHERE state_key IS NULL AND origin_server_ts < $1)",
+        )
+        .bind(cutoff_ts)
+        .execute(pool)
+        .await?;
+        let result = sqlx::query("DELETE FROM events WHERE state_key IS NULL AND origin_server_ts < $1")
+            .bind(cutoff_ts)
+            .execute(pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
 }
 
 mod mongo {
@@ -631,5 +660,37 @@ mod mongo {
         }
         let cursor = event_relations(db).find(filter).await?;
         Ok(cursor.try_collect().await?)
+    }
+
+    pub async fn delete_non_state_events_older_than(
+        db: &Database,
+        cutoff_ts: i64,
+    ) -> StorageResult<u64> {
+        let raw: mongodb::Collection<Document> = db.collection("events");
+        let mut deleted = 0u64;
+        loop {
+            let batch: Vec<Document> = raw
+                .find(doc! { "state_key": mongodb::bson::Bson::Null, "origin_server_ts": { "$lt": cutoff_ts } })
+                .projection(doc! { "event_id": 1 })
+                .limit(1000)
+                .await?
+                .try_collect()
+                .await?;
+            if batch.is_empty() {
+                return Ok(deleted);
+            }
+            let ids: Vec<String> = batch
+                .iter()
+                .filter_map(|d| d.get_str("event_id").ok().map(str::to_string))
+                .collect();
+            event_relations(db)
+                .delete_many(doc! { "child_event_id": { "$in": &ids } })
+                .await?;
+            let result = raw.delete_many(doc! { "event_id": { "$in": &ids } }).await?;
+            deleted += result.deleted_count;
+            if result.deleted_count == 0 {
+                return Ok(deleted);
+            }
+        }
     }
 }

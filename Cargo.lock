@@ -358,6 +358,7 @@ name = "bicerin-events"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bicerin-config",
  "bicerin-error",
  "bicerin-rooms",
  "bicerin-storage",

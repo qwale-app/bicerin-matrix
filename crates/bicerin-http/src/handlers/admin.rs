@@ -52,6 +52,19 @@ pub async fn deactivate_user(
 
 const NONCE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+/// Deletes a room completely (state, members, messages). Meant for operators and integrations that know a room is
+/// gone for good, e.g. a bridge portal whose chat no longer exists. Idempotent: an unknown room is not an error.
+pub async fn delete_room(
+    _admin: AdminAuth,
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+) -> BicerinResult<Json<Value>> {
+    let removed = bicerin_storage::prune::delete_rooms(&state.pool, std::slice::from_ref(&room_id))
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "deleted": removed })))
+}
+
 /// Issues a single-use nonce for shared-secret registration, mirroring
 /// Synapse's admin registration flow. Requires `matrix.registration_shared_secret`
 /// to be configured; otherwise the whole mechanism is disabled.

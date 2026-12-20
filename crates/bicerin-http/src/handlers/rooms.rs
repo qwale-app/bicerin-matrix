@@ -302,9 +302,16 @@ pub async fn send_event(
     user: AuthUser,
     State(state): State<AppState>,
     Path((room_id, event_type, txn_id)): Path<(String, String, String)>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     Json(content): Json<Value>,
 ) -> BicerinResult<Json<Value>> {
     let endpoint = format!("send:{}:{}", room_id, event_type);
+    // Timestamp massaging is an application-service feature (`?ts=<ms>`): ordinary clients can't set event times.
+    let timestamp_ms = if user.device_id == "APPSERVICE" {
+        query.get("ts").and_then(|ts| ts.parse::<i64>().ok())
+    } else {
+        None
+    };
 
     if let Some(existing) = bicerin_storage::transactions::get_transaction(
         &state.pool,
@@ -321,7 +328,7 @@ pub async fn send_event(
 
     let (event_id, stream_id) = state
         .events
-        .send_event(&room_id, &user.user_id, &event_type, content, Some(&txn_id))
+        .send_event(&room_id, &user.user_id, &event_type, content, Some(&txn_id), timestamp_ms)
         .await?;
     let result = json!({ "event_id": event_id });
 

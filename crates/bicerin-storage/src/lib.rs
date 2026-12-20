@@ -8,6 +8,7 @@ pub mod filters;
 pub mod media;
 pub mod mongo_schema;
 pub mod presence;
+pub mod prune;
 pub mod push;
 pub mod room_keys;
 pub mod rooms;
