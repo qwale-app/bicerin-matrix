@@ -100,9 +100,9 @@ pub async fn dispatch_batch(
             &appservice.namespaces,
             "rooms",
             room_id,
-        ) || members.iter().any(|m| {
-            bicerin_storage::appservice::owns_user(&appservice, server_name, &m.user_id)
-        });
+        ) || members
+            .iter()
+            .any(|m| bicerin_storage::appservice::owns_user(&appservice, server_name, &m.user_id));
 
         let matched: Vec<&EventRecord> = events
             .iter()

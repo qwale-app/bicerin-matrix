@@ -181,11 +181,15 @@ impl EventService {
         for input in params.events {
             crate::validation::validate_event_type(&input.event_type)?;
             crate::validation::validate_event_content(&input.content)?;
-            if crate::validation::is_state_event_type(&input.event_type) || input.state_key.is_some()
+            if crate::validation::is_state_event_type(&input.event_type)
+                || input.state_key.is_some()
             {
                 return Err(BicerinError::MatrixError {
                     errcode: "M_INVALID_PARAM".into(),
-                    error: format!("{} is a state event and cannot be sent via batch_send", input.event_type),
+                    error: format!(
+                        "{} is a state event and cannot be sent via batch_send",
+                        input.event_type
+                    ),
                 });
             }
             let sender = input.sender.unwrap_or_else(|| params.requester.clone());
@@ -248,9 +252,10 @@ impl EventService {
         let reserve_count = to_insert.len() as i64 + extra_for_receipt;
         let max_stream_id;
         {
-            let reservation = bicerin_storage::events::reserve_stream_ids(&self.store, reserve_count)
-                .await
-                .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            let reservation =
+                bicerin_storage::events::reserve_stream_ids(&self.store, reserve_count)
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))?;
             for (idx, event) in to_insert.iter_mut().enumerate() {
                 event.stream_id = reservation.id_at(idx as i64);
             }
@@ -263,7 +268,8 @@ impl EventService {
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
             max_stream_id = reservation.last_id();
-            if let (Some(reader), Some(last_event)) = (params.mark_read_by.as_deref(), to_insert.last())
+            if let (Some(reader), Some(last_event)) =
+                (params.mark_read_by.as_deref(), to_insert.last())
             {
                 let receipt_stream_id = reservation.id_at(to_insert.len() as i64);
                 let _ = bicerin_storage::filters::upsert_receipt(

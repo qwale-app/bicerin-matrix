@@ -533,69 +533,71 @@ impl SyncService {
                 .map(|event| apply_event_fields(event, filter.as_ref()))
                 .collect();
 
-            let (room_account_data, receipt_records, public_receipt, private_receipt, joined_members, invited_members) =
-                tokio::try_join!(
-                    async {
-                        bicerin_storage::client_data::get_account_data(
-                            &self.store,
-                            user_id,
-                            room_id,
-                        )
+            let (
+                room_account_data,
+                receipt_records,
+                public_receipt,
+                private_receipt,
+                joined_members,
+                invited_members,
+            ) = tokio::try_join!(
+                async {
+                    bicerin_storage::client_data::get_account_data(&self.store, user_id, room_id)
                         .await
                         .map_err(|e| BicerinError::Internal(e.to_string()))
-                    },
-                    async {
-                        let receipt_since = if is_initial { 0 } else { since_position };
-                        bicerin_storage::filters::get_receipts_since(
-                            &self.store,
-                            room_id,
-                            receipt_since,
-                            current_position,
-                        )
-                        .await
-                        .map_err(|e| BicerinError::Internal(e.to_string()))
-                    },
-                    async {
-                        bicerin_storage::filters::get_latest_receipt(
-                            &self.store,
-                            room_id,
-                            user_id,
-                            "m.read",
-                            "",
-                        )
-                        .await
-                        .map_err(|e| BicerinError::Internal(e.to_string()))
-                    },
-                    async {
-                        bicerin_storage::filters::get_latest_receipt(
-                            &self.store,
-                            room_id,
-                            user_id,
-                            "m.read.private",
-                            "",
-                        )
-                        .await
-                        .map_err(|e| BicerinError::Internal(e.to_string()))
-                    },
-                    async {
-                        bicerin_storage::rooms::get_room_members_by_membership(
-                            &self.store,
-                            room_id,
-                            "join",
-                        )
-                        .await
-                        .map_err(|e| BicerinError::Internal(e.to_string()))
-                    },
-                    async {
-                        bicerin_storage::rooms::get_room_members_by_membership(
-                            &self.store,
-                            room_id,
-                            "invite",
-                        )
-                        .await
-                        .map_err(|e| BicerinError::Internal(e.to_string()))
-                    },
-                )?;
+                },
+                async {
+                    let receipt_since = if is_initial { 0 } else { since_position };
+                    bicerin_storage::filters::get_receipts_since(
+                        &self.store,
+                        room_id,
+                        receipt_since,
+                        current_position,
+                    )
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))
+                },
+                async {
+                    bicerin_storage::filters::get_latest_receipt(
+                        &self.store,
+                        room_id,
+                        user_id,
+                        "m.read",
+                        "",
+                    )
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))
+                },
+                async {
+                    bicerin_storage::filters::get_latest_receipt(
+                        &self.store,
+                        room_id,
+                        user_id,
+                        "m.read.private",
+                        "",
+                    )
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))
+                },
+                async {
+                    bicerin_storage::rooms::get_room_members_by_membership(
+                        &self.store,
+                        room_id,
+                        "join",
+                    )
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))
+                },
+                async {
+                    bicerin_storage::rooms::get_room_members_by_membership(
+                        &self.store,
+                        room_id,
+                        "invite",
+                    )
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))
+                },
+            )?;
             let room_account_data = room_account_data
                 .into_iter()
                 .filter(|record| {

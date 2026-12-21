@@ -76,13 +76,13 @@ impl AuthService {
         if let Some(cached) = self.appservice_cache.get(token).await {
             return Ok(cached);
         }
-        let found = match bicerin_storage::appservice::get_appservice_by_as_token(&self.store, token)
-            .await
-        {
-            Ok(appservice) => Some(appservice),
-            Err(bicerin_storage::db::StorageError::NotFound) => None,
-            Err(error) => return Err(BicerinError::Internal(error.to_string())),
-        };
+        let found =
+            match bicerin_storage::appservice::get_appservice_by_as_token(&self.store, token).await
+            {
+                Ok(appservice) => Some(appservice),
+                Err(bicerin_storage::db::StorageError::NotFound) => None,
+                Err(error) => return Err(BicerinError::Internal(error.to_string())),
+            };
         self.appservice_cache
             .insert(token.to_string(), found.clone())
             .await;

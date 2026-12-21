@@ -136,7 +136,8 @@ async fn run_socket(
     let mut flush_deadline: Option<Instant> = None;
 
     loop {
-        let coalesce_wait = flush_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let coalesce_wait =
+            flush_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         tokio::select! {
             _ = async {
                 if let Some(wait) = coalesce_wait {

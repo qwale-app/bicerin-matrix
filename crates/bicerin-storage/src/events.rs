@@ -78,7 +78,10 @@ impl StreamRangeReservation {
 
 /// Reserves `count` contiguous stream positions with a single counter round
 /// trip while holding the stream lock until the returned guard is dropped.
-pub async fn reserve_stream_ids(store: &Store, count: i64) -> StorageResult<StreamRangeReservation> {
+pub async fn reserve_stream_ids(
+    store: &Store,
+    count: i64,
+) -> StorageResult<StreamRangeReservation> {
     let guard = stream_lock().lock_owned().await;
     if count <= 0 {
         return Ok(StreamRangeReservation {
@@ -109,7 +112,9 @@ pub async fn insert_events_with_relations_batch(
         return Ok(());
     }
     match store {
-        Store::Postgres(pool) => pg::insert_events_with_relations_batch(pool, events, relations).await,
+        Store::Postgres(pool) => {
+            pg::insert_events_with_relations_batch(pool, events, relations).await
+        }
         Store::Mongo(backend) => {
             mongo::insert_events_with_relations_batch(&backend.database, events, relations).await
         }
@@ -1026,7 +1031,11 @@ mod mongo {
             .ordered(false)
             .build();
         if !event_batch.is_empty() {
-            if let Err(err) = events(db).insert_many(event_batch).with_options(opts.clone()).await {
+            if let Err(err) = events(db)
+                .insert_many(event_batch)
+                .with_options(opts.clone())
+                .await
+            {
                 if !is_only_duplicate_bulk_errors(&err) {
                     return Err(err.into());
                 }
