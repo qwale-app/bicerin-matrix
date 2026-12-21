@@ -12,8 +12,6 @@ Bicerin was inspired by Beeper's proprietary hungryserv Matrix server used for t
 
 - [`DOCS.md`](./DOCS.md) — architecture, configuration, and API reference.
 - [`BICERIN_MATRIX_API.md`](./BICERIN_MATRIX_API.md) — endpoint compatibility matrix.
-- [`DEPLOYMENT_PLAN.md`](./DEPLOYMENT_PLAN.md) — production deployment on DigitalOcean with MongoDB Atlas and Caddy.
-- [`TESTING.md`](./TESTING.md) — local testing notes and bridge setup.
 
 ## Why "unfederated"?
 
@@ -167,8 +165,7 @@ account-security operations use User-Interactive Auth (UIA).
 
 ## Deployment
 
-For a production deployment using a DigitalOcean Droplet, MongoDB Atlas,
-Caddy-managed TLS, and GitHub Release-triggered CI/CD, see
-[DigitalOcean and MongoDB Atlas deployment](DEPLOYMENT_PLAN.md).
-That guide includes the hardening checklist, health check, rollback steps,
-and the breaking changes to review before upgrading an existing deployment.
+For a production deployment, run one Bicerin process per database, terminate
+TLS with a reverse proxy, and keep secrets out of version control. See
+[`DOCS.md`](./DOCS.md) for configuration and security details, and review the
+breaking changes before you upgrade an existing deployment.

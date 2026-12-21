@@ -351,14 +351,121 @@ mod pg {
 mod mongo {
     use super::{AppserviceRecord, AppserviceTransactionRecord};
     use crate::db::{StorageError, StorageResult};
+    use chrono::{DateTime, Utc};
     use futures::stream::TryStreamExt;
-    use mongodb::bson::doc;
+    use mongodb::bson::{self, doc};
     use mongodb::Database;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    mod flex_datetime {
+        use super::*;
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawDateTime {
+            Bson(bson::DateTime),
+            Rfc3339(String),
+        }
+
+        pub fn serialize<S: Serializer>(dt: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
+            bson::DateTime::from_chrono(*dt).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+            match RawDateTime::deserialize(d)? {
+                RawDateTime::Bson(dt) => Ok(dt.to_chrono()),
+                RawDateTime::Rfc3339(raw) => DateTime::parse_from_rfc3339(&raw)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(serde::de::Error::custom),
+            }
+        }
+    }
+
+    mod flex_datetime_opt {
+        use super::*;
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawDateTime {
+            Bson(bson::DateTime),
+            Rfc3339(String),
+        }
+
+        pub fn serialize<S: Serializer>(
+            dt: &Option<DateTime<Utc>>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            match dt {
+                Some(dt) => s.serialize_some(&bson::DateTime::from_chrono(*dt)),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<DateTime<Utc>>, D::Error> {
+            match Option::<RawDateTime>::deserialize(d)? {
+                Some(RawDateTime::Bson(dt)) => Ok(Some(dt.to_chrono())),
+                Some(RawDateTime::Rfc3339(raw)) => DateTime::parse_from_rfc3339(&raw)
+                    .map(|dt| Some(dt.with_timezone(&Utc)))
+                    .map_err(serde::de::Error::custom),
+                None => Ok(None),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct MongoAppserviceTransaction {
+        transaction_id: String,
+        appservice_id: String,
+        first_stream_id: i64,
+        last_stream_id: i64,
+        payload: serde_json::Value,
+        attempts: i32,
+        #[serde(default, with = "flex_datetime_opt")]
+        next_retry_at: Option<DateTime<Utc>>,
+        #[serde(default, with = "flex_datetime_opt")]
+        delivered_at: Option<DateTime<Utc>>,
+        #[serde(with = "flex_datetime")]
+        created_at: DateTime<Utc>,
+    }
+
+    impl From<&AppserviceTransactionRecord> for MongoAppserviceTransaction {
+        fn from(r: &AppserviceTransactionRecord) -> Self {
+            Self {
+                transaction_id: r.transaction_id.clone(),
+                appservice_id: r.appservice_id.clone(),
+                first_stream_id: r.first_stream_id,
+                last_stream_id: r.last_stream_id,
+                payload: r.payload.clone(),
+                attempts: r.attempts,
+                next_retry_at: r.next_retry_at,
+                delivered_at: r.delivered_at,
+                created_at: r.created_at,
+            }
+        }
+    }
+
+    impl From<MongoAppserviceTransaction> for AppserviceTransactionRecord {
+        fn from(r: MongoAppserviceTransaction) -> Self {
+            Self {
+                transaction_id: r.transaction_id,
+                appservice_id: r.appservice_id,
+                first_stream_id: r.first_stream_id,
+                last_stream_id: r.last_stream_id,
+                payload: r.payload,
+                attempts: r.attempts,
+                next_retry_at: r.next_retry_at,
+                delivered_at: r.delivered_at,
+                created_at: r.created_at,
+            }
+        }
+    }
 
     fn appservices(db: &Database) -> mongodb::Collection<AppserviceRecord> {
         db.collection("appservices")
     }
-    fn appservice_transactions(db: &Database) -> mongodb::Collection<AppserviceTransactionRecord> {
+    fn appservice_transactions(db: &Database) -> mongodb::Collection<MongoAppserviceTransaction> {
         db.collection("appservice_transactions")
     }
 
@@ -407,7 +514,8 @@ mod mongo {
         db: &Database,
         txn: &AppserviceTransactionRecord,
     ) -> StorageResult<()> {
-        appservice_transactions(db).insert_one(txn).await?;
+        let doc = MongoAppserviceTransaction::from(txn);
+        appservice_transactions(db).insert_one(doc).await?;
         Ok(())
     }
 
@@ -443,7 +551,8 @@ mod mongo {
             .sort(doc! { "first_stream_id": 1, "created_at": 1 })
             .limit(limit)
             .await?;
-        Ok(cursor.try_collect().await?)
+        let records: Vec<MongoAppserviceTransaction> = cursor.try_collect().await?;
+        Ok(records.into_iter().map(Into::into).collect())
     }
 
     pub async fn mark_transaction_delivered(
@@ -473,5 +582,35 @@ mod mongo {
             )
             .await?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn deserializes_both_bson_datetime_and_rfc3339_strings() {
+            let now = Utc::now();
+            let from_bson = doc! {
+                "transaction_id": "tx1",
+                "appservice_id": "whatsapp",
+                "first_stream_id": 1_i64,
+                "last_stream_id": 2_i64,
+                "payload": {},
+                "attempts": 1_i32,
+                "next_retry_at": bson::DateTime::from_chrono(now),
+                "delivered_at": bson::Bson::Null,
+                "created_at": now.to_rfc3339(),
+            };
+            let decoded: MongoAppserviceTransaction =
+                bson::from_document(from_bson).expect("should decode mixed BSON/RFC3339 doc");
+            assert_eq!(decoded.transaction_id, "tx1");
+            assert!(decoded.next_retry_at.is_some());
+            assert!(decoded.delivered_at.is_none());
+
+            let encoded = bson::to_document(&decoded).expect("should serialize");
+            assert!(matches!(encoded.get("created_at"), Some(bson::Bson::DateTime(_))));
+            assert!(matches!(encoded.get("next_retry_at"), Some(bson::Bson::DateTime(_))));
+        }
     }
 }

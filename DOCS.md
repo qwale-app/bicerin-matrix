@@ -54,8 +54,7 @@ simplifications relative to a general-purpose homeserver (Synapse, Dendrite):
 - **Application services (bridges) are the intended primary traffic
   source** per `designplan.txt`, and are wired up at the HTTP layer:
   registration ingestion, identity assertion, `m.login.application_service`,
-  and outbound transaction delivery are all implemented — see `TESTING.md`
-  (private) for the connect walkthrough and the
+  and outbound transaction delivery are all implemented. See the
   [Application services / bridges](#application-services--bridges) section
   below.
 
@@ -702,8 +701,6 @@ homeserver side; it's Bicerin that calls *out* to the bridge:
   transactions after a bounded attempt cap. Registrations are validated at
   startup; removed registrations are deleted from the datastore. Delivered
   transaction and push payloads are pruned periodically.
-
-See `TESTING.md` (private) for the full connect-a-bridge walkthrough.
 
 ## Compatibility and breaking changes
 

@@ -38,7 +38,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 /// exposes a reserved ID before the row that uses it is written.
 ///
 /// Multi-instance deployments still need a shared lock (for example a
-/// database advisory lock) or user sharding; see DEPLOYMENT_PLAN.md.
+/// database advisory lock) or user sharding.
 fn stream_lock() -> Arc<Mutex<()>> {
     static LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
     LOCK.get_or_init(|| Arc::new(Mutex::new(()))).clone()
