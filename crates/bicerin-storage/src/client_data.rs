@@ -10,6 +10,7 @@ pub struct AccountDataRecord {
     pub event_type: String,
     pub content: serde_json::Value,
     pub stream_id: i64,
+    #[serde(deserialize_with = "crate::flex_datetime::deserialize")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -306,7 +307,8 @@ mod mongo {
     ) -> StorageResult<()> {
         let content = mongodb::bson::to_bson(&record.content)
             .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
-        let updated_at = mongodb::bson::DateTime::from_chrono(record.updated_at);
+        let updated_at = mongodb::bson::to_bson(&record.updated_at)
+            .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
         let cond = doc! { "$lt": [ { "$ifNull": ["$stream_id", -1i64] }, record.stream_id ] };
         db.collection::<AccountDataRecord>("account_data")
             .update_one(

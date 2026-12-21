@@ -10,6 +10,16 @@ pub fn normalize_user_id(username: &str, server_name: &str) -> String {
     }
 }
 
+/// Reserved service-account localparts that cannot be registered by users or
+/// authenticated with a password.
+pub const RESERVED_LOCALPARTS: &[&str] = &["admin"];
+
+pub fn is_reserved_localpart(localpart: &str) -> bool {
+    RESERVED_LOCALPARTS
+        .iter()
+        .any(|reserved| localpart.eq_ignore_ascii_case(reserved))
+}
+
 /// Validates a localpart against the (simplified) Matrix user ID grammar:
 /// lowercase ascii letters, digits, and `._=-/`.
 pub fn validate_localpart(localpart: &str) -> BicerinResult<()> {

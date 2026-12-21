@@ -193,6 +193,38 @@ async fn load_appservice_registrations(
     Ok(loaded_ids)
 }
 
+/// Ensures the special `admin` service account exists with no password hash,
+/// so it cannot be claimed by registration or logged into with a password.
+async fn ensure_admin_service_account(
+    store: &bicerin_storage::Store,
+    server_name: &str,
+) -> anyhow::Result<()> {
+    let localpart = "admin";
+    let user_id = format!("@{localpart}:{server_name}");
+    match bicerin_storage::users::create_user(
+        store,
+        &bicerin_storage::users::UserRecord {
+            user_id: user_id.clone(),
+            localpart: localpart.to_string(),
+            password_hash: None,
+            display_name: Some("Admin".to_string()),
+            avatar_url: None,
+            is_guest: false,
+            is_deactivated: false,
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    {
+        Ok(()) => {
+            tracing::info!(user_id = %user_id, "created reserved admin service account");
+        }
+        Err(bicerin_storage::db::StorageError::Conflict(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 /// Outbound client for the delivery workers. Redirects are disabled so a
 /// validated push/appservice URL cannot bounce to an internal address.
 fn delivery_client() -> reqwest::Client {
@@ -594,6 +626,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     store.init_schema().await?;
+    ensure_admin_service_account(&store, &config.server.server_name).await?;
     load_appservice_registrations(&store, &config).await?;
 
     let auth = Arc::new(bicerin_auth::AuthService::new(

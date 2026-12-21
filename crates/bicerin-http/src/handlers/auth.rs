@@ -99,6 +99,13 @@ pub async fn login(
         .ok_or_else(|| BicerinError::BadRequest("missing password".to_string()))?;
 
     let user_id = normalize_user_id(&username, &state.server_name);
+    let login_localpart = user_id
+        .strip_prefix('@')
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(&username);
+    if is_reserved_localpart(login_localpart) {
+        return Err(BicerinError::Forbidden);
+    }
     let user = match bicerin_storage::users::get_user(&state.pool, &user_id).await {
         Ok(user) => user,
         Err(bicerin_storage::db::StorageError::NotFound) => return Err(BicerinError::Forbidden),
@@ -460,6 +467,12 @@ pub async fn register(
 
     if let Some(username) = body.username.as_deref() {
         validate_localpart(username)?;
+        if is_reserved_localpart(username) {
+            return Err(BicerinError::MatrixError {
+                errcode: "M_INVALID_USERNAME".to_string(),
+                error: "This username is reserved.".to_string(),
+            });
+        }
     }
     let scope = format!("register:{}", body.username.as_deref().unwrap_or(""));
     let session = body
@@ -481,6 +494,12 @@ pub async fn register(
         None => generate_localpart(),
     };
     validate_localpart(&localpart)?;
+    if is_reserved_localpart(&localpart) {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_INVALID_USERNAME".to_string(),
+            error: "This username is reserved.".to_string(),
+        });
+    }
 
     let password = body
         .password
@@ -609,6 +628,12 @@ pub async fn register_available(
     Query(query): Query<AvailableQuery>,
 ) -> BicerinResult<Json<Value>> {
     validate_localpart(&query.username)?;
+    if is_reserved_localpart(&query.username) {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_USER_IN_USE".to_string(),
+            error: "Desired user ID is reserved.".to_string(),
+        });
+    }
     let user_id = format!("@{}:{}", query.username, state.server_name);
     match bicerin_storage::users::get_user(&state.pool, &user_id).await {
         Ok(_) => Err(BicerinError::MatrixError {

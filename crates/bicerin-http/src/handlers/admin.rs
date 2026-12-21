@@ -91,6 +91,16 @@ pub async fn deactivate_user(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
 ) -> BicerinResult<Json<Value>> {
+    let localpart = user_id
+        .strip_prefix('@')
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(&user_id);
+    if crate::util::is_reserved_localpart(localpart) {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_FORBIDDEN".to_string(),
+            error: "The reserved admin service account cannot be deactivated.".to_string(),
+        });
+    }
     match bicerin_storage::users::get_user(&state.pool, &user_id).await {
         Ok(_) => {}
         Err(bicerin_storage::db::StorageError::NotFound) => return Err(BicerinError::NotFound),

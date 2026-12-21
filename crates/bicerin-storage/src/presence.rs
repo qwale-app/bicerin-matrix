@@ -10,6 +10,7 @@ pub struct PresenceRecord {
     pub last_active_ts: i64,
     pub currently_active: bool,
     pub stream_id: i64,
+    #[serde(deserialize_with = "crate::flex_datetime::deserialize")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -122,7 +123,8 @@ mod mongo {
             .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
         let status_msg = mongodb::bson::to_bson(&record.status_msg)
             .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
-        let updated_at = mongodb::bson::DateTime::from_chrono(record.updated_at);
+        let updated_at = mongodb::bson::to_bson(&record.updated_at)
+            .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
         let cond = doc! { "$lt": [ { "$ifNull": ["$stream_id", -1i64] }, record.stream_id ] };
         presence(db)
             .update_one(

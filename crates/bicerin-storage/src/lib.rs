@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod db;
 pub mod events;
 pub mod filters;
+pub(crate) mod flex_datetime;
 pub mod media;
 pub mod mongo_schema;
 pub mod presence;
@@ -64,5 +65,60 @@ mod tests {
             restored.created_at.timestamp_millis(),
             event.created_at.timestamp_millis()
         );
+    }
+
+    #[test]
+    fn room_records_accept_bson_datetime_rfc3339_and_missing_event_id() {
+        use super::filters::RoomReceiptRecord;
+        use super::rooms::{RoomMemberRecord, RoomStateRecord};
+        use bson::doc;
+
+        let ts = Utc
+            .timestamp_millis_opt(1_700_000_000_123)
+            .single()
+            .unwrap();
+        let bson_dt = bson::DateTime::from_chrono(ts);
+        let rfc3339 = ts.to_rfc3339();
+
+        let member: RoomMemberRecord = bson::from_document(doc! {
+            "room_id": "!r:x",
+            "user_id": "@u:x",
+            "membership": "join",
+            "display_name": bson::Bson::Null,
+            "avatar_url": bson::Bson::Null,
+            "sender": "@u:x",
+            "stream_id": 1i64,
+            "updated_at": bson_dt,
+        })
+        .expect("RoomMemberRecord with BSON DateTime and missing event_id");
+        assert_eq!(member.event_id, "");
+        assert_eq!(member.updated_at.timestamp_millis(), ts.timestamp_millis());
+
+        let state: RoomStateRecord = bson::from_document(doc! {
+            "room_id": "!r:x",
+            "event_type": "m.room.create",
+            "state_key": "",
+            "content": { "m.federate": false },
+            "sender": "@u:x",
+            "stream_id": 1i64,
+            "updated_at": &rfc3339,
+        })
+        .expect("RoomStateRecord with RFC3339 and missing event_id");
+        assert_eq!(state.event_id, "");
+        assert_eq!(state.updated_at.timestamp_millis(), ts.timestamp_millis());
+
+        let receipt: RoomReceiptRecord = bson::from_document(doc! {
+            "room_id": "!r:x",
+            "user_id": "@u:x",
+            "receipt_type": "m.read",
+            "thread_id": "",
+            "event_stream_id": 1i64,
+            "stream_id": 2i64,
+            "timestamp": 123i64,
+            "updated_at": bson_dt,
+        })
+        .expect("RoomReceiptRecord with BSON DateTime and missing event_id");
+        assert_eq!(receipt.event_id, "");
+        assert_eq!(receipt.updated_at.timestamp_millis(), ts.timestamp_millis());
     }
 }

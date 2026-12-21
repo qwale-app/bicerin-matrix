@@ -38,8 +38,10 @@ pub struct RoomMemberRecord {
     pub display_name: Option<String>,
     pub avatar_url: Option<String>,
     pub sender: String,
+    #[serde(default)]
     pub event_id: String,
     pub stream_id: i64,
+    #[serde(deserialize_with = "crate::flex_datetime::deserialize")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -48,10 +50,12 @@ pub struct RoomStateRecord {
     pub room_id: String,
     pub event_type: String,
     pub state_key: String,
+    #[serde(default)]
     pub event_id: String,
     pub content: serde_json::Value,
     pub sender: String,
     pub stream_id: i64,
+    #[serde(deserialize_with = "crate::flex_datetime::deserialize")]
     pub updated_at: DateTime<Utc>,
 }
 

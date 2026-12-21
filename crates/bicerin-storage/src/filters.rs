@@ -63,10 +63,12 @@ pub struct RoomReceiptRecord {
     pub user_id: String,
     pub receipt_type: String,
     pub thread_id: String,
+    #[serde(default)]
     pub event_id: String,
     pub event_stream_id: i64,
     pub stream_id: i64,
     pub timestamp: Option<i64>,
+    #[serde(deserialize_with = "crate::flex_datetime::deserialize")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -102,7 +104,8 @@ pub async fn upsert_receipt(store: &Store, record: &RoomReceiptRecord) -> Storag
             };
             let timestamp = mongodb::bson::to_bson(&record.timestamp)
                 .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
-            let updated_at = mongodb::bson::DateTime::from_chrono(record.updated_at);
+            let updated_at = mongodb::bson::to_bson(&record.updated_at)
+                .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
             collection
                 .update_one(
                     identity,

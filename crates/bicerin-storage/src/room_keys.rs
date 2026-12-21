@@ -18,6 +18,7 @@ pub struct BackupSessionRecord {
     pub room_id: String,
     pub session_id: String,
     pub data: serde_json::Value,
+    #[serde(deserialize_with = "crate::flex_datetime::deserialize")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -435,7 +436,8 @@ mod mongo {
                 ] },
             ] },
         ] };
-        let updated_at = mongodb::bson::DateTime::from_chrono(record.updated_at);
+        let updated_at = mongodb::bson::to_bson(&record.updated_at)
+            .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
         let result = sessions(db)
             .update_one(
                 filter,
