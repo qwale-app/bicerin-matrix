@@ -554,8 +554,14 @@ mod mongo {
             assert!(decoded.delivered_at.is_none());
 
             let encoded = bson::to_document(&decoded).expect("should serialize");
-            assert!(matches!(encoded.get("created_at"), Some(bson::Bson::DateTime(_))));
-            assert!(matches!(encoded.get("next_retry_at"), Some(bson::Bson::DateTime(_))));
+            assert!(matches!(
+                encoded.get("created_at"),
+                Some(bson::Bson::DateTime(_))
+            ));
+            assert!(matches!(
+                encoded.get("next_retry_at"),
+                Some(bson::Bson::DateTime(_))
+            ));
         }
     }
 }
