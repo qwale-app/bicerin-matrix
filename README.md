@@ -6,7 +6,7 @@
 
 Bicerin is an early-stage, purpose-built [Matrix](https://matrix.org) homeserver written in Rust. Unlike general-purpose homeservers (e.g. Synapse, Dendrite, Conduit), Bicerin is **deliberately narrow**: it implements a single-tenant, **unfederated** Matrix homeserver optimized for using Matrix bridges. It is designed to make using Matrix bridges as easy as possible without requiring unnecessary Matrix server-to-server federation bloat.
 
-Bicerin was inspired by Beeper's proprietary hungryserv Matrix server used for their commercial Beeper app.
+Bicerin is currently the main engine behind the [Moka app](https://mokachat.app/).
 
 ## Documentation
 
