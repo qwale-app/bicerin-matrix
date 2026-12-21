@@ -245,7 +245,8 @@ async fn send_sync(
         .await
     {
         Ok(response) => response,
-        Err(_error) => {
+        Err(error) => {
+            tracing::error!(error = %error, user_id = %user.user_id, "WebSocket sync failed");
             let payload = serde_json::json!({
                 "errcode": "M_UNKNOWN",
                 "error": "Failed to sync"

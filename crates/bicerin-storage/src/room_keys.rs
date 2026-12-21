@@ -444,7 +444,7 @@ mod mongo {
                     "version": &record.version,
                     "room_id": &record.room_id,
                     "session_id": &record.session_id,
-                    "data": { "$cond": [better.clone(), candidate, "$data"] },
+                    "data": { "$cond": [better.clone(), { "$literal": candidate }, "$data"] },
                     "updated_at": { "$cond": [better, updated_at, "$updated_at"] },
                 } }],
             )

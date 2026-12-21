@@ -771,7 +771,7 @@ mod mongo {
                 .unwrap_or(mongodb::bson::Bson::Null);
             set.insert(
                 field,
-                doc! { "$cond": [cond.clone(), value, format!("${field}")] },
+                doc! { "$cond": [cond.clone(), doc! { "$literal": value }, format!("${field}")] },
             );
         }
         room_members(db)
@@ -874,7 +874,7 @@ mod mongo {
                 .unwrap_or(mongodb::bson::Bson::Null);
             set.insert(
                 field,
-                doc! { "$cond": [cond.clone(), value, format!("${field}")] },
+                doc! { "$cond": [cond.clone(), doc! { "$literal": value }, format!("${field}")] },
             );
         }
         room_state(db)

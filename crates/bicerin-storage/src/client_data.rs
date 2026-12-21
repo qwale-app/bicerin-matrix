@@ -316,7 +316,7 @@ mod mongo {
                         "user_id": &record.user_id,
                         "room_id": &record.room_id,
                         "event_type": &record.event_type,
-                        "content": { "$cond": [cond.clone(), content, "$content"] },
+                        "content": { "$cond": [cond.clone(), { "$literal": content }, "$content"] },
                         "stream_id": { "$cond": [cond.clone(), record.stream_id, { "$ifNull": ["$stream_id", 0i64] }] },
                         "updated_at": { "$cond": [cond, updated_at, "$updated_at"] },
                     } },

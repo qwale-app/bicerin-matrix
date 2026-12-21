@@ -111,7 +111,7 @@ pub async fn upsert_receipt(store: &Store, record: &RoomReceiptRecord) -> Storag
                         "user_id": &record.user_id,
                         "receipt_type": &record.receipt_type,
                         "thread_id": &record.thread_id,
-                        "event_id": { "$cond": [cond.clone(), &record.event_id, "$event_id"] },
+                        "event_id": { "$cond": [cond.clone(), { "$literal": &record.event_id }, "$event_id"] },
                         "event_stream_id": { "$cond": [cond.clone(), record.event_stream_id, { "$ifNull": ["$event_stream_id", 0i64] }] },
                         "stream_id": { "$cond": [cond.clone(), record.stream_id, { "$ifNull": ["$stream_id", 0i64] }] },
                         "timestamp": { "$cond": [cond.clone(), timestamp, "$timestamp"] },

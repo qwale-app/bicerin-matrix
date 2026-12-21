@@ -130,7 +130,7 @@ mod mongo {
                 vec![doc! { "$set": {
                     "user_id": &record.user_id,
                     "presence": { "$cond": [cond.clone(), presence_bson, "$presence"] },
-                    "status_msg": { "$cond": [cond.clone(), status_msg, "$status_msg"] },
+                    "status_msg": { "$cond": [cond.clone(), { "$literal": status_msg }, "$status_msg"] },
                     "last_active_ts": { "$cond": [cond.clone(), record.last_active_ts, { "$ifNull": ["$last_active_ts", 0i64] }] },
                     "currently_active": { "$cond": [cond.clone(), record.currently_active, { "$ifNull": ["$currently_active", false] }] },
                     "stream_id": { "$cond": [cond.clone(), record.stream_id, { "$ifNull": ["$stream_id", 0i64] }] },
