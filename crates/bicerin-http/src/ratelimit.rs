@@ -307,9 +307,9 @@ fn extract_access_token(request: &axum::extract::Request) -> Option<String> {
 /// Application services whose registration sets `rate_limited: false` are
 /// exempt from the HTTP limiter (matching the Matrix registration field).
 async fn appservice_is_unlimited(state: &crate::AppState, token: &str) -> bool {
-    match bicerin_storage::appservice::get_appservice_by_as_token(&state.pool, token).await {
-        Ok(appservice) => !appservice.rate_limited,
-        Err(_) => false,
+    match state.auth.get_appservice_by_token(token).await {
+        Ok(Some(appservice)) => !appservice.rate_limited,
+        _ => false,
     }
 }
 

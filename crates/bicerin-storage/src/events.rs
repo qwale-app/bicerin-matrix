@@ -57,6 +57,65 @@ impl StreamReservation {
     }
 }
 
+/// Holds a contiguous block of reserved stream IDs under the global stream
+/// lock until dropped. Callers must finish inserting before dropping it.
+pub struct StreamRangeReservation {
+    start_stream_id: i64,
+    count: i64,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl StreamRangeReservation {
+    pub fn id_at(&self, offset: i64) -> i64 {
+        debug_assert!(offset >= 0 && offset < self.count);
+        self.start_stream_id + offset
+    }
+
+    pub fn last_id(&self) -> Option<i64> {
+        (self.count > 0).then_some(self.start_stream_id + self.count - 1)
+    }
+}
+
+/// Reserves `count` contiguous stream positions with a single counter round
+/// trip while holding the stream lock until the returned guard is dropped.
+pub async fn reserve_stream_ids(store: &Store, count: i64) -> StorageResult<StreamRangeReservation> {
+    let guard = stream_lock().lock_owned().await;
+    if count <= 0 {
+        return Ok(StreamRangeReservation {
+            start_stream_id: 0,
+            count: 0,
+            _guard: guard,
+        });
+    }
+    let end_stream_id = match store {
+        Store::Postgres(pool) => pg::get_next_stream_id_range(pool, count).await?,
+        Store::Mongo(backend) => mongo::get_next_stream_id_range(&backend.database, count).await?,
+    };
+    Ok(StreamRangeReservation {
+        start_stream_id: end_stream_id - count + 1,
+        count,
+        _guard: guard,
+    })
+}
+
+/// Bulk-inserts a batch of events and their relation rows. Duplicate event IDs
+/// are ignored so retried backfill batches are idempotent.
+pub async fn insert_events_with_relations_batch(
+    store: &Store,
+    events: &[EventRecord],
+    relations: &[EventRelationRecord],
+) -> StorageResult<()> {
+    if events.is_empty() && relations.is_empty() {
+        return Ok(());
+    }
+    match store {
+        Store::Postgres(pool) => pg::insert_events_with_relations_batch(pool, events, relations).await,
+        Store::Mongo(backend) => {
+            mongo::insert_events_with_relations_batch(&backend.database, events, relations).await
+        }
+    }
+}
+
 /// Reserves the next stream position and holds the stream lock until the
 /// returned guard is dropped. Callers must finish writing before dropping it.
 pub async fn reserve_stream_id(store: &Store) -> StorageResult<StreamReservation> {
@@ -124,6 +183,21 @@ pub async fn get_event(store: &Store, event_id: &str) -> StorageResult<EventReco
     match store {
         Store::Postgres(pool) => pg::get_event(pool, event_id).await,
         Store::Mongo(backend) => mongo::get_event(&backend.database, event_id).await,
+    }
+}
+
+/// Fetches many events in one query, avoiding per-event N+1 lookups when
+/// enriching room state snapshots for `/sync` or `/state`.
+pub async fn get_events_by_ids(
+    store: &Store,
+    event_ids: &[String],
+) -> StorageResult<Vec<EventRecord>> {
+    if event_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    match store {
+        Store::Postgres(pool) => pg::get_events_by_ids(pool, event_ids).await,
+        Store::Mongo(backend) => mongo::get_events_by_ids(&backend.database, event_ids).await,
     }
 }
 
@@ -516,6 +590,19 @@ mod pg {
         Ok(row_to_record(row))
     }
 
+    pub async fn get_events_by_ids(
+        pool: &sqlx::PgPool,
+        event_ids: &[String],
+    ) -> StorageResult<Vec<EventRecord>> {
+        let rows = sqlx::query_as::<_, EventRow>(
+            "SELECT event_id, room_id, sender, stream_id, origin_server_ts, event_type, state_key, room_version, content, unsigned, redacts, depth, auth_events_json, prev_events_json, created_at FROM events WHERE event_id = ANY($1)"
+        )
+        .bind(event_ids)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_record).collect())
+    }
+
     pub async fn count_unread_messages(
         pool: &sqlx::PgPool,
         room_id: &str,
@@ -632,6 +719,67 @@ mod pg {
         Ok(row.0)
     }
 
+    pub async fn get_next_stream_id_range(pool: &sqlx::PgPool, count: i64) -> StorageResult<i64> {
+        let row: (i64,) = sqlx::query_as(
+            "SELECT setval('event_stream_seq', (CASE WHEN is_called THEN last_value ELSE 0 END) + $1, true) FROM event_stream_seq",
+        )
+        .bind(count)
+        .fetch_one(pool)
+        .await?;
+        Ok(row.0)
+    }
+
+    pub async fn insert_events_with_relations_batch(
+        pool: &sqlx::PgPool,
+        events: &[EventRecord],
+        relations: &[EventRelationRecord],
+    ) -> StorageResult<()> {
+        let mut tx = pool.begin().await?;
+        for chunk in events.chunks(250) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "INSERT INTO events (event_id, room_id, sender, stream_id, origin_server_ts, event_type, state_key, room_version, content, unsigned, redacts, depth, auth_events_json, prev_events_json, created_at) ",
+            );
+            qb.push_values(chunk, |mut b, event| {
+                let auth_json =
+                    serde_json::to_value(&event.auth_events).unwrap_or(serde_json::json!([]));
+                let prev_json =
+                    serde_json::to_value(&event.prev_events).unwrap_or(serde_json::json!([]));
+                b.push_bind(&event.event_id)
+                    .push_bind(&event.room_id)
+                    .push_bind(&event.sender)
+                    .push_bind(event.stream_id)
+                    .push_bind(event.origin_server_ts)
+                    .push_bind(&event.event_type)
+                    .push_bind(&event.state_key)
+                    .push_bind(&event.room_version)
+                    .push_bind(&event.content)
+                    .push_bind(&event.unsigned)
+                    .push_bind(&event.redacts)
+                    .push_bind(event.depth)
+                    .push_bind(auth_json)
+                    .push_bind(prev_json)
+                    .push_bind(event.created_at);
+            });
+            qb.push(" ON CONFLICT (event_id) DO NOTHING");
+            qb.build().execute(&mut *tx).await?;
+        }
+        for chunk in relations.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "INSERT INTO event_relations (room_id, parent_event_id, child_event_id, rel_type) ",
+            );
+            qb.push_values(chunk, |mut b, rel| {
+                b.push_bind(&rel.room_id)
+                    .push_bind(&rel.parent_event_id)
+                    .push_bind(&rel.child_event_id)
+                    .push_bind(&rel.rel_type);
+            });
+            qb.push(" ON CONFLICT DO NOTHING");
+            qb.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn get_current_stream_position(pool: &sqlx::PgPool) -> StorageResult<i64> {
         // The stream also contains account-data, key-change, and to-device
         // updates, none of which are room events. Read the allocator rather
@@ -741,6 +889,16 @@ mod mongo {
             .ok_or(StorageError::NotFound)
     }
 
+    pub async fn get_events_by_ids(
+        db: &Database,
+        event_ids: &[String],
+    ) -> StorageResult<Vec<EventRecord>> {
+        let cursor = events(db)
+            .find(doc! { "event_id": { "$in": event_ids } })
+            .await?;
+        Ok(cursor.try_collect().await?)
+    }
+
     pub async fn count_unread_messages(
         db: &Database,
         room_id: &str,
@@ -841,10 +999,14 @@ mod mongo {
     }
 
     pub async fn get_next_stream_id(db: &Database) -> StorageResult<i64> {
+        get_next_stream_id_range(db, 1).await
+    }
+
+    pub async fn get_next_stream_id_range(db: &Database, count: i64) -> StorageResult<i64> {
         let doc = counters(db)
             .find_one_and_update(
                 doc! { "_id": "event_stream" },
-                doc! { "$inc": { "seq": 1i64 } },
+                doc! { "$inc": { "seq": count } },
             )
             .upsert(true)
             .return_document(ReturnDocument::After)
@@ -853,6 +1015,46 @@ mod mongo {
                 StorageError::Internal("counter upsert returned no document".to_string())
             })?;
         Ok(doc.get_i64("seq").unwrap_or(0))
+    }
+
+    pub async fn insert_events_with_relations_batch(
+        db: &Database,
+        event_batch: &[EventRecord],
+        relation_batch: &[EventRelationRecord],
+    ) -> StorageResult<()> {
+        let opts = mongodb::options::InsertManyOptions::builder()
+            .ordered(false)
+            .build();
+        if !event_batch.is_empty() {
+            if let Err(err) = events(db).insert_many(event_batch).with_options(opts.clone()).await {
+                if !is_only_duplicate_bulk_errors(&err) {
+                    return Err(err.into());
+                }
+            }
+        }
+        if !relation_batch.is_empty() {
+            if let Err(err) = event_relations(db)
+                .insert_many(relation_batch)
+                .with_options(opts)
+                .await
+            {
+                if !is_only_duplicate_bulk_errors(&err) {
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_only_duplicate_bulk_errors(err: &mongodb::error::Error) -> bool {
+        match err.kind.as_ref() {
+            mongodb::error::ErrorKind::BulkWrite(bulk) => {
+                !bulk.write_errors.is_empty()
+                    && bulk.write_errors.values().all(|e| e.code == 11000)
+                    && bulk.write_concern_errors.is_empty()
+            }
+            _ => is_duplicate_key_error(err),
+        }
     }
 
     pub async fn get_current_stream_position(db: &Database) -> StorageResult<i64> {

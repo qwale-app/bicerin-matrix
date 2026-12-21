@@ -31,6 +31,8 @@ pub struct AuthService {
     pub store: Store,
     pub server_name: String,
     token_cache: Cache<String, CachedAuth>,
+    appservice_cache: Cache<String, Option<bicerin_storage::appservice::AppserviceRecord>>,
+    appservice_user_cache: Cache<String, ()>,
     /// Local revocation clocks. Cache entries older than the clock are ignored
     /// immediately, even while Moka's asynchronous invalidation is pending.
     user_revocations: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
@@ -44,14 +46,47 @@ impl AuthService {
             .time_to_live(Duration::from_secs(5 * 60))
             .support_invalidation_closures()
             .build();
+        let appservice_cache = Cache::builder()
+            .max_capacity(1_024)
+            .time_to_live(Duration::from_secs(30))
+            .build();
+        let appservice_user_cache = Cache::builder()
+            .max_capacity(100_000)
+            .time_to_live(Duration::from_secs(60))
+            .build();
 
         Self {
             store,
             server_name,
             token_cache,
+            appservice_cache,
+            appservice_user_cache,
             user_revocations: Arc::new(Mutex::new(HashMap::new())),
             device_revocations: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Cached appservice lookup by `as_token` (shared by auth and rate limiting).
+    /// Negative lookups are cached briefly too so repeated user-token requests
+    /// avoid hitting the datastore for the appservice table on every call.
+    pub async fn get_appservice_by_token(
+        &self,
+        token: &str,
+    ) -> BicerinResult<Option<bicerin_storage::appservice::AppserviceRecord>> {
+        if let Some(cached) = self.appservice_cache.get(token).await {
+            return Ok(cached);
+        }
+        let found = match bicerin_storage::appservice::get_appservice_by_as_token(&self.store, token)
+            .await
+        {
+            Ok(appservice) => Some(appservice),
+            Err(bicerin_storage::db::StorageError::NotFound) => None,
+            Err(error) => return Err(BicerinError::Internal(error.to_string())),
+        };
+        self.appservice_cache
+            .insert(token.to_string(), found.clone())
+            .await;
+        Ok(found)
     }
 
     /// Authenticates a request's bearer/query-param token.
@@ -72,14 +107,10 @@ impl AuthService {
             }
         }
 
-        match bicerin_storage::appservice::get_appservice_by_as_token(&self.store, token).await {
-            Ok(appservice) => {
-                return self
-                    .authenticate_as_appservice(&appservice, requested_user_id)
-                    .await;
-            }
-            Err(bicerin_storage::db::StorageError::NotFound) => {}
-            Err(error) => return Err(BicerinError::Internal(error.to_string())),
+        if let Some(appservice) = self.get_appservice_by_token(token).await? {
+            return self
+                .authenticate_as_appservice(&appservice, requested_user_id)
+                .await;
         }
 
         let hashed_token = bicerin_types::auth::hash_access_token(token);
@@ -192,6 +223,9 @@ impl AuthService {
     }
 
     async fn ensure_appservice_user(&self, user_id: &str) -> BicerinResult<()> {
+        if self.appservice_user_cache.get(user_id).await.is_some() {
+            return Ok(());
+        }
         match bicerin_storage::users::get_user(&self.store, user_id).await {
             Ok(user) => {
                 if user.is_deactivated {
@@ -200,6 +234,9 @@ impl AuthService {
                         error: "This account has been deactivated".to_string(),
                     });
                 }
+                self.appservice_user_cache
+                    .insert(user_id.to_string(), ())
+                    .await;
                 return Ok(());
             }
             Err(bicerin_storage::db::StorageError::NotFound) => {}
@@ -235,6 +272,9 @@ impl AuthService {
             other => Err(BicerinError::Internal(other.to_string())),
         })?;
 
+        self.appservice_user_cache
+            .insert(user_id.to_string(), ())
+            .await;
         Ok(())
     }
 
@@ -248,10 +288,17 @@ impl AuthService {
         if let Ok(mut revocations) = self.user_revocations.lock() {
             revocations.insert(user_id.to_string(), Utc::now());
         }
-        let user_id = user_id.to_string();
+        let user_id_owned = user_id.to_string();
         let _ = self
             .token_cache
-            .invalidate_entries_if(move |_, cached| cached.identity.user_id == user_id);
+            .invalidate_entries_if(move |_, cached| cached.identity.user_id == user_id_owned);
+        let cache = self.appservice_user_cache.clone();
+        let user_id_owned = user_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                cache.invalidate(&user_id_owned).await;
+            });
+        }
     }
 
     /// Drops every cached token for one device (device deletion).

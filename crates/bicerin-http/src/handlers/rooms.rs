@@ -476,6 +476,81 @@ pub async fn send_event(
     Ok(Json(result))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BatchSendEventBody {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub content: Value,
+    pub sender: Option<String>,
+    pub origin_server_ts: Option<i64>,
+    pub event_id: Option<String>,
+    pub state_key: Option<String>,
+    pub redacts: Option<String>,
+    pub unsigned: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct BatchSendBody {
+    #[serde(default)]
+    pub forward_if_no_messages: bool,
+    #[serde(default)]
+    pub forward: bool,
+    #[serde(default)]
+    pub send_notification: bool,
+    pub mark_read_by: Option<String>,
+    #[serde(default)]
+    pub events: Vec<BatchSendEventBody>,
+}
+
+/// `POST /_matrix/client/unstable/com.beeper.backfill/rooms/{roomId}/batch_send`
+/// (`com.beeper.batch_sending`): lets application-service bridges backfill a
+/// batch of historical events in a single HTTP request and bulk DB write.
+pub async fn batch_send_events(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<BatchSendBody>,
+) -> BicerinResult<Json<Value>> {
+    if !user.is_appservice {
+        return Err(BicerinError::Forbidden);
+    }
+    let _ = (body.forward_if_no_messages, body.forward);
+    if let Some(reader) = body.mark_read_by.as_deref() {
+        bicerin_events::validation::validate_user_id(reader)?;
+    }
+
+    let events = body
+        .events
+        .into_iter()
+        .map(|ev| bicerin_events::service::BatchEventInput {
+            event_type: ev.event_type,
+            content: ev.content,
+            sender: ev.sender,
+            origin_server_ts: ev.origin_server_ts,
+            event_id: ev.event_id,
+            state_key: ev.state_key,
+            redacts: ev.redacts,
+            unsigned: ev.unsigned,
+        })
+        .collect();
+
+    let (event_ids, max_stream_id) = state
+        .events
+        .send_events_batch(bicerin_events::service::BatchSendParams {
+            room_id: room_id.clone(),
+            requester: user.user_id,
+            send_notification: body.send_notification,
+            mark_read_by: body.mark_read_by,
+            events,
+        })
+        .await?;
+
+    if let Some(stream_id) = max_stream_id {
+        state.sync_bus.notify(room_id, stream_id);
+    }
+    Ok(Json(json!({ "event_ids": event_ids })))
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct RedactBody {
     pub reason: Option<String>,
@@ -571,11 +646,22 @@ async fn state_records_to_client_events(
     state: &AppState,
     records: Vec<RoomStateRecord>,
 ) -> Vec<Value> {
+    if records.is_empty() {
+        return vec![];
+    }
+    let event_ids: Vec<String> = records.iter().map(|r| r.event_id.clone()).collect();
+    let fetched: std::collections::HashMap<String, EventRecord> =
+        bicerin_storage::events::get_events_by_ids(&state.pool, &event_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|event| (event.event_id.clone(), event))
+            .collect();
     let mut events = Vec::with_capacity(records.len());
     for record in records {
-        match bicerin_storage::events::get_event(&state.pool, &record.event_id).await {
-            Ok(event) => events.push(event_to_client_event(&event)),
-            Err(_) => events.push(state_to_client_event(record)),
+        match fetched.get(&record.event_id) {
+            Some(event) => events.push(event_to_client_event(event)),
+            None => events.push(state_to_client_event(record)),
         }
     }
     events

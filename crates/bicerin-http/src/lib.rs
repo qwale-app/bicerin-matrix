@@ -135,6 +135,10 @@ pub fn router(state: AppState) -> Router {
             put(handlers::rooms::send_event),
         )
         .route(
+            "/unstable/com.beeper.backfill/rooms/:roomId/batch_send",
+            post(handlers::rooms::batch_send_events),
+        )
+        .route(
             "/v3/rooms/:roomId/redact/:eventId/:txnId",
             put(handlers::rooms::redact_event),
         )

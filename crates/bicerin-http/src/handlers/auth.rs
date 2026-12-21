@@ -19,7 +19,8 @@ pub async fn get_versions() -> Json<Value> {
         ],
         "unstable_features": {
             "com.bicerin.unfederated": true,
-            "com.bicerin.e2ee": true
+            "com.bicerin.e2ee": true,
+            "com.beeper.batch_sending": true
         }
     }))
 }

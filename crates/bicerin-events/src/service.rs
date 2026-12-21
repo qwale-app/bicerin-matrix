@@ -9,6 +9,27 @@ pub struct EventService {
     pub max_event_age_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BatchEventInput {
+    pub event_type: String,
+    pub content: Value,
+    pub sender: Option<String>,
+    pub origin_server_ts: Option<i64>,
+    pub event_id: Option<String>,
+    pub state_key: Option<String>,
+    pub redacts: Option<String>,
+    pub unsigned: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchSendParams {
+    pub room_id: String,
+    pub requester: String,
+    pub send_notification: bool,
+    pub mark_read_by: Option<String>,
+    pub events: Vec<BatchEventInput>,
+}
+
 impl EventService {
     pub fn new(store: bicerin_storage::Store, server_name: String) -> Self {
         Self {
@@ -133,6 +154,150 @@ impl EventService {
         tracing::debug!(event_id = %event_id, room_id = %room_id, event_type = %event_type, stream_id = stream_id, "event persisted");
 
         Ok((event_id, stream_id))
+    }
+
+    /// Inserts a batch of historical events (`com.beeper.batch_sending`) in one
+    /// contiguous stream-ID block and bulk write, emitting a single batched
+    /// appservice transaction and suppressing push when `send_notification` is false.
+    pub async fn send_events_batch(
+        &self,
+        params: BatchSendParams,
+    ) -> BicerinResult<(Vec<String>, Option<i64>)> {
+        crate::validation::validate_room_id(&params.room_id)?;
+        if params.events.is_empty() {
+            return Ok((vec![], None));
+        }
+        let room = bicerin_storage::rooms::get_room(&self.store, &params.room_id)
+            .await
+            .map_err(|_| BicerinError::NotFound)?;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now = chrono::Utc::now();
+        let mut event_ids = Vec::with_capacity(params.events.len());
+        let mut to_insert = Vec::with_capacity(params.events.len());
+        let mut relations = Vec::new();
+        let mut pending_event_ids = std::collections::HashSet::with_capacity(params.events.len());
+
+        for input in params.events {
+            crate::validation::validate_event_type(&input.event_type)?;
+            crate::validation::validate_event_content(&input.content)?;
+            if crate::validation::is_state_event_type(&input.event_type) || input.state_key.is_some()
+            {
+                return Err(BicerinError::MatrixError {
+                    errcode: "M_INVALID_PARAM".into(),
+                    error: format!("{} is a state event and cannot be sent via batch_send", input.event_type),
+                });
+            }
+            let sender = input.sender.unwrap_or_else(|| params.requester.clone());
+            crate::validation::validate_user_id(&sender)?;
+            let origin_server_ts = input
+                .origin_server_ts
+                .map_or(now_ms, |ts| ts.clamp(0, now_ms));
+            let event_id = match input.event_id {
+                Some(id) if !id.is_empty() => {
+                    crate::validation::validate_event_id(&id)?;
+                    id
+                }
+                _ => format!(
+                    "${}:{}",
+                    uuid::Uuid::new_v4().to_string().replace('-', ""),
+                    self.server_name
+                ),
+            };
+            event_ids.push(event_id.clone());
+
+            if let Some(max_age) = self.max_event_age_ms {
+                if origin_server_ts < now_ms - max_age {
+                    continue;
+                }
+            }
+
+            let event = EventRecord {
+                event_id: event_id.clone(),
+                room_id: params.room_id.clone(),
+                sender,
+                stream_id: 0,
+                origin_server_ts,
+                event_type: input.event_type,
+                state_key: None,
+                room_version: room.room_version.clone(),
+                content: input.content,
+                unsigned: input.unsigned,
+                redacts: input.redacts,
+                depth: 0,
+                auth_events: vec![],
+                prev_events: vec![],
+                created_at: now,
+            };
+            if let Some(relation) = crate::relations::relation_for_event(&event)? {
+                // In a backfill batch, a reaction/reply may reference an event earlier in the same batch.
+                if !pending_event_ids.contains(&relation.parent_event_id) {
+                    let _ = crate::relations::validate_relation(&self.store, &relation).await;
+                }
+                relations.push(relation);
+            }
+            pending_event_ids.insert(event_id);
+            to_insert.push(event);
+        }
+
+        if to_insert.is_empty() {
+            return Ok((event_ids, None));
+        }
+
+        let extra_for_receipt = i64::from(params.mark_read_by.is_some());
+        let reserve_count = to_insert.len() as i64 + extra_for_receipt;
+        let max_stream_id;
+        {
+            let reservation = bicerin_storage::events::reserve_stream_ids(&self.store, reserve_count)
+                .await
+                .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            for (idx, event) in to_insert.iter_mut().enumerate() {
+                event.stream_id = reservation.id_at(idx as i64);
+            }
+            bicerin_storage::events::insert_events_with_relations_batch(
+                &self.store,
+                &to_insert,
+                &relations,
+            )
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+
+            max_stream_id = reservation.last_id();
+            if let (Some(reader), Some(last_event)) = (params.mark_read_by.as_deref(), to_insert.last())
+            {
+                let receipt_stream_id = reservation.id_at(to_insert.len() as i64);
+                let _ = bicerin_storage::filters::upsert_receipt(
+                    &self.store,
+                    &bicerin_storage::filters::RoomReceiptRecord {
+                        room_id: params.room_id.clone(),
+                        user_id: reader.to_string(),
+                        receipt_type: "m.read".to_string(),
+                        thread_id: String::new(),
+                        event_id: last_event.event_id.clone(),
+                        event_stream_id: last_event.stream_id,
+                        stream_id: receipt_stream_id,
+                        timestamp: Some(now_ms),
+                        updated_at: now,
+                    },
+                )
+                .await;
+            }
+        }
+
+        crate::appservice_dispatch::dispatch_batch(
+            &self.store,
+            &self.server_name,
+            &params.room_id,
+            &to_insert,
+        )
+        .await;
+        if params.send_notification {
+            for event in &to_insert {
+                crate::push_dispatch::dispatch(&self.store, event).await;
+            }
+        }
+
+        Ok((event_ids, max_stream_id))
     }
 
     pub async fn redact_event(

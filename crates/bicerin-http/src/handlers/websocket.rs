@@ -19,6 +19,9 @@ const MAX_CONNECTIONS_PER_USER: usize = 8;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
+/// Coalesce bursts of room updates (e.g. bridge backfill) into fewer `/sync` frames.
+const SYNC_COALESCE_DEBOUNCE: Duration = Duration::from_millis(80);
+const SYNC_COALESCE_MAX_WAIT: Duration = Duration::from_millis(400);
 
 /// A Bicerin extension that streams normal `/sync` responses over a WebSocket.
 #[derive(Debug, Deserialize, Default)]
@@ -129,8 +132,26 @@ async fn run_socket(
         return;
     }
 
+    let mut pending_since: Option<Instant> = None;
+    let mut flush_deadline: Option<Instant> = None;
+
     loop {
+        let coalesce_wait = flush_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         tokio::select! {
+            _ = async {
+                if let Some(wait) = coalesce_wait {
+                    tokio::time::sleep(wait).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if flush_deadline.is_some() => {
+                pending_since = None;
+                flush_deadline = None;
+                if !send_sync(&mut socket, &state, &user, &mut since).await {
+                    return;
+                }
+                room_ids = joined_room_ids(&state, &user.user_id).await;
+            },
             update = updates.recv() => {
                 let should_sync = match update {
                     Ok(update) if update_is_relevant(&update, &user.user_id, &room_ids) => true,
@@ -149,10 +170,18 @@ async fn run_socket(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
                 if should_sync {
-                    if !send_sync(&mut socket, &state, &user, &mut since).await {
-                        return;
+                    let now = Instant::now();
+                    let first = *pending_since.get_or_insert(now);
+                    let max_deadline = first + SYNC_COALESCE_MAX_WAIT;
+                    flush_deadline = Some((now + SYNC_COALESCE_DEBOUNCE).min(max_deadline));
+                    if now >= max_deadline {
+                        pending_since = None;
+                        flush_deadline = None;
+                        if !send_sync(&mut socket, &state, &user, &mut since).await {
+                            return;
+                        }
+                        room_ids = joined_room_ids(&state, &user.user_id).await;
                     }
-                    room_ids = joined_room_ids(&state, &user.user_id).await;
                 }
             },
             revocation = revocations.recv() => {
