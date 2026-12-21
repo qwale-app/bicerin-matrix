@@ -29,11 +29,94 @@ pub struct EventRelationRecord {
 
 use crate::db::StorageResult;
 use crate::store::Store;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+/// Serializes stream-position allocation with the write that consumes the
+/// position. Sync reads the watermark through the same lock. This gives
+/// single-process deployments a strict commit order: a sync token never
+/// exposes a reserved ID before the row that uses it is written.
+///
+/// Multi-instance deployments still need a shared lock (for example a
+/// database advisory lock) or user sharding; see DEPLOYMENT_PLAN.md.
+fn stream_lock() -> Arc<Mutex<()>> {
+    static LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(Mutex::new(()))).clone()
+}
+
+/// Holds the global stream lock until dropped. Keep this value alive until
+/// the database write that uses `id()` has completed.
+pub struct StreamReservation {
+    stream_id: i64,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl StreamReservation {
+    pub fn id(&self) -> i64 {
+        self.stream_id
+    }
+}
+
+/// Reserves the next stream position and holds the stream lock until the
+/// returned guard is dropped. Callers must finish writing before dropping it.
+pub async fn reserve_stream_id(store: &Store) -> StorageResult<StreamReservation> {
+    let guard = stream_lock().lock_owned().await;
+    let stream_id = match store {
+        Store::Postgres(pool) => pg::get_next_stream_id(pool).await?,
+        Store::Mongo(backend) => mongo::get_next_stream_id(&backend.database).await?,
+    };
+    Ok(StreamReservation {
+        stream_id,
+        _guard: guard,
+    })
+}
 
 pub async fn insert_event(store: &Store, event: &EventRecord) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => pg::insert_event(pool, event).await,
         Store::Mongo(backend) => mongo::insert_event(&backend.database, event).await,
+    }
+}
+
+/// Inserts an event and, when present, its relation row. PostgreSQL uses one
+/// transaction so a relation failure cannot leave a half-indexed event.
+pub async fn insert_event_with_relation(
+    store: &Store,
+    event: &EventRecord,
+    relation: Option<&EventRelationRecord>,
+) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            let mut tx = pool.begin().await?;
+            pg::insert_event_tx(&mut tx, event).await?;
+            if let Some(relation) = relation {
+                pg::insert_event_relation_tx(&mut tx, relation).await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            mongo::insert_event(&backend.database, event).await?;
+            if let Some(relation) = relation {
+                mongo::insert_event_relation(&backend.database, relation).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Applies a redaction to the stored event and all derived projections
+/// (`room_state`, `room_members`, and the room summary fields).
+pub async fn apply_redaction(
+    store: &Store,
+    redacted: &EventRecord,
+    redaction_event: &EventRecord,
+) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => pg::apply_redaction(pool, redacted, redaction_event).await,
+        Store::Mongo(backend) => {
+            mongo::apply_redaction(&backend.database, redacted, redaction_event).await
+        }
     }
 }
 
@@ -44,8 +127,9 @@ pub async fn get_event(store: &Store, event_id: &str) -> StorageResult<EventReco
     }
 }
 
-/// Strips a redacted event's content in place, as the Matrix spec requires
-/// once a redaction has been accepted.
+/// Compatibility helper: strips an event's content to `{}`. New code should
+/// use [`apply_redaction`], which applies Matrix redaction rules and updates
+/// derived state.
 pub async fn redact_event_content(store: &Store, event_id: &str) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => {
@@ -177,16 +261,16 @@ pub async fn get_events_since(
     }
 }
 
-/// Reserves the next global stream position. Backed by a Postgres sequence
-/// or, for MongoDB, an atomic `$inc` on a singleton counter document.
+/// Reserves and immediately releases a stream position. Prefer
+/// [`reserve_stream_id`] and keep the guard until the write is done.
 pub async fn get_next_stream_id(store: &Store) -> StorageResult<i64> {
-    match store {
-        Store::Postgres(pool) => pg::get_next_stream_id(pool).await,
-        Store::Mongo(backend) => mongo::get_next_stream_id(&backend.database).await,
-    }
+    Ok(reserve_stream_id(store).await?.id())
 }
 
+/// Reads the committed stream watermark while holding the stream lock, so no
+/// writer has an allocated-but-unwritten position at the moment of reading.
 pub async fn get_current_stream_position(store: &Store) -> StorageResult<i64> {
+    let _guard = stream_lock().lock_owned().await;
     match store {
         Store::Postgres(pool) => pg::get_current_stream_position(pool).await,
         Store::Mongo(backend) => mongo::get_current_stream_position(&backend.database).await,
@@ -196,7 +280,10 @@ pub async fn get_current_stream_position(store: &Store) -> StorageResult<i64> {
 /// Deletes non-state events (messages, reactions, ...) whose `origin_server_ts`
 /// is before `cutoff_ts` (milliseconds), along with their relation rows. Room
 /// state is never touched. Returns how many events were removed.
-pub async fn delete_non_state_events_older_than(store: &Store, cutoff_ts: i64) -> StorageResult<u64> {
+pub async fn delete_non_state_events_older_than(
+    store: &Store,
+    cutoff_ts: i64,
+) -> StorageResult<u64> {
     match store {
         Store::Postgres(pool) => pg::delete_non_state_events_older_than(pool, cutoff_ts).await,
         Store::Mongo(backend) => {
@@ -268,7 +355,10 @@ mod pg {
         }
     }
 
-    pub async fn insert_event(pool: &sqlx::PgPool, event: &EventRecord) -> StorageResult<()> {
+    async fn write_event<'e, E>(executor: E, event: &EventRecord) -> StorageResult<()>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
         let auth_json = serde_json::to_value(&event.auth_events).unwrap_or(serde_json::json!([]));
         let prev_json = serde_json::to_value(&event.prev_events).unwrap_or(serde_json::json!([]));
         sqlx::query(
@@ -290,8 +380,128 @@ mod pg {
         .bind(&auth_json)
         .bind(&prev_json)
         .bind(event.created_at)
-        .execute(pool)
+        .execute(executor)
         .await?;
+        Ok(())
+    }
+
+    pub async fn insert_event(pool: &sqlx::PgPool, event: &EventRecord) -> StorageResult<()> {
+        write_event(pool, event).await
+    }
+
+    pub async fn insert_event_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: &EventRecord,
+    ) -> StorageResult<()> {
+        write_event(&mut **tx, event).await
+    }
+
+    pub async fn insert_event_relation_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        rel: &EventRelationRecord,
+    ) -> StorageResult<()> {
+        sqlx::query(
+            "INSERT INTO event_relations (room_id, parent_event_id, child_event_id, rel_type) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING"
+        )
+        .bind(&rel.room_id)
+        .bind(&rel.parent_event_id)
+        .bind(&rel.child_event_id)
+        .bind(&rel.rel_type)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn apply_redaction(
+        pool: &sqlx::PgPool,
+        redacted: &EventRecord,
+        redaction_event: &EventRecord,
+    ) -> StorageResult<()> {
+        let mut tx = pool.begin().await?;
+        let result = sqlx::query("UPDATE events SET content=$2, unsigned=$3 WHERE event_id=$1")
+            .bind(&redacted.event_id)
+            .bind(&redacted.content)
+            .bind(&redacted.unsigned)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
+        if let Some(state_key) = &redacted.state_key {
+            // Only the current state event for a (type, state_key) slot may
+            // change the cached projection. Redacting an older event must not
+            // clear or overwrite newer room/member state.
+            let state_result = sqlx::query(
+                "UPDATE room_state SET content=$4 WHERE room_id=$1 AND event_type=$2 AND state_key=$3 AND event_id=$5",
+            )
+            .bind(&redacted.room_id)
+            .bind(&redacted.event_type)
+            .bind(state_key)
+            .bind(&redacted.content)
+            .bind(&redacted.event_id)
+            .execute(&mut *tx)
+            .await?;
+            if state_result.rows_affected() > 0 {
+                match redacted.event_type.as_str() {
+                    "m.room.member" => {
+                        let display = redacted
+                            .content
+                            .get("displayname")
+                            .and_then(serde_json::Value::as_str);
+                        let avatar = redacted
+                            .content
+                            .get("avatar_url")
+                            .and_then(serde_json::Value::as_str);
+                        sqlx::query(
+                            "UPDATE room_members SET display_name=$3, avatar_url=$4 WHERE room_id=$1 AND user_id=$2",
+                        )
+                        .bind(&redacted.room_id)
+                        .bind(state_key)
+                        .bind(display)
+                        .bind(avatar)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    "m.room.name" => {
+                        let value = redacted
+                            .content
+                            .get("name")
+                            .and_then(serde_json::Value::as_str);
+                        sqlx::query("UPDATE rooms SET name=$2 WHERE room_id=$1")
+                            .bind(&redacted.room_id)
+                            .bind(value)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    "m.room.topic" => {
+                        let value = redacted
+                            .content
+                            .get("topic")
+                            .and_then(serde_json::Value::as_str);
+                        sqlx::query("UPDATE rooms SET topic=$2 WHERE room_id=$1")
+                            .bind(&redacted.room_id)
+                            .bind(value)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    "m.room.canonical_alias" => {
+                        let value = redacted
+                            .content
+                            .get("alias")
+                            .and_then(serde_json::Value::as_str);
+                        sqlx::query("UPDATE rooms SET canonical_alias=$2 WHERE room_id=$1")
+                            .bind(&redacted.room_id)
+                            .bind(value)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Keep the redaction event stream id visible to callers that inspect it.
+        let _ = redaction_event;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -313,7 +523,7 @@ mod pg {
         after_stream_id: i64,
         through_stream_id: i64,
     ) -> StorageResult<u64> {
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events WHERE room_id=$1 AND sender<>$2 AND stream_id>$3 AND stream_id<=$4 AND event_type IN ('m.room.message','m.room.encrypted','m.sticker')")
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events WHERE room_id=$1 AND sender<>$2 AND stream_id>$3 AND stream_id<=$4 AND event_type IN ('m.room.message','m.room.encrypted','m.sticker') AND unsigned->'redacted_because' IS NULL AND COALESCE(content->'m.relates_to'->>'rel_type','') <> 'm.replace'")
             .bind(room_id)
             .bind(user_id)
             .bind(after_stream_id)
@@ -332,7 +542,7 @@ mod pg {
         through_stream_id: i64,
     ) -> StorageResult<u64> {
         let (count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM events WHERE room_id=$1 AND sender<>$2 AND stream_id>$3 AND stream_id<=$4 AND event_type IN ('m.room.message','m.sticker') AND ((content->'m.mentions'->'user_ids') @> to_jsonb(ARRAY[$5]::text[]) OR content->'m.mentions'->>'room' = 'true')"
+            "SELECT COUNT(*) FROM events WHERE room_id=$1 AND sender<>$2 AND stream_id>$3 AND stream_id<=$4 AND event_type IN ('m.room.message','m.sticker') AND unsigned->'redacted_because' IS NULL AND COALESCE(content->'m.relates_to'->>'rel_type','') <> 'm.replace' AND ((content->'m.mentions'->'user_ids') @> to_jsonb(ARRAY[$5]::text[]) OR content->'m.mentions'->>'room' = 'true')"
         )
         .bind(room_id)
         .bind(user_id)
@@ -478,17 +688,23 @@ mod pg {
         pool: &sqlx::PgPool,
         cutoff_ts: i64,
     ) -> StorageResult<u64> {
-        sqlx::query(
-            "DELETE FROM event_relations WHERE child_event_id IN (SELECT event_id FROM events WHERE state_key IS NULL AND origin_server_ts < $1)",
+        let mut tx = pool.begin().await?;
+        let deleted_ids: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM events WHERE state_key IS NULL AND origin_server_ts < $1 RETURNING event_id",
         )
         .bind(cutoff_ts)
-        .execute(pool)
+        .fetch_all(&mut *tx)
         .await?;
-        let result = sqlx::query("DELETE FROM events WHERE state_key IS NULL AND origin_server_ts < $1")
-            .bind(cutoff_ts)
-            .execute(pool)
+        if !deleted_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM event_relations WHERE child_event_id = ANY($1) OR parent_event_id = ANY($1)",
+            )
+            .bind(&deleted_ids)
+            .execute(&mut *tx)
             .await?;
-        Ok(result.rows_affected())
+        }
+        tx.commit().await?;
+        Ok(deleted_ids.len() as u64)
     }
 }
 
@@ -538,6 +754,10 @@ mod mongo {
                 "sender": {"$ne": user_id},
                 "stream_id": {"$gt": after_stream_id, "$lte": through_stream_id},
                 "event_type": {"$in": ["m.room.message", "m.room.encrypted", "m.sticker"]},
+                "$and": [
+                    { "unsigned.redacted_because": null },
+                    { "content.m.relates_to.rel_type": { "$ne": "m.replace" } },
+                ],
             })
             .await?)
     }
@@ -556,9 +776,13 @@ mod mongo {
                 "sender": {"$ne": user_id},
                 "stream_id": {"$gt": after_stream_id, "$lte": through_stream_id},
                 "event_type": {"$in": ["m.room.message", "m.sticker"]},
-                "$or": [
-                    { "content.m.mentions.user_ids": recipient_id },
-                    { "content.m.mentions.room": true },
+                "$and": [
+                    { "unsigned.redacted_because": null },
+                    { "content.m.relates_to.rel_type": { "$ne": "m.replace" } },
+                    { "$or": [
+                        { "content.m.mentions.user_ids": recipient_id },
+                        { "content.m.mentions.room": true },
+                    ]},
                 ],
             })
             .await?)
@@ -684,13 +908,95 @@ mod mongo {
                 .filter_map(|d| d.get_str("event_id").ok().map(str::to_string))
                 .collect();
             event_relations(db)
-                .delete_many(doc! { "child_event_id": { "$in": &ids } })
+                .delete_many(doc! {
+                    "$or": [
+                        { "child_event_id": { "$in": &ids } },
+                        { "parent_event_id": { "$in": &ids } },
+                    ]
+                })
                 .await?;
-            let result = raw.delete_many(doc! { "event_id": { "$in": &ids } }).await?;
+            let result = raw
+                .delete_many(doc! { "event_id": { "$in": &ids } })
+                .await?;
             deleted += result.deleted_count;
             if result.deleted_count == 0 {
                 return Ok(deleted);
             }
         }
+    }
+
+    pub async fn apply_redaction(
+        db: &Database,
+        redacted: &EventRecord,
+        redaction_event: &EventRecord,
+    ) -> StorageResult<()> {
+        let _ = redaction_event;
+        let content = mongodb::bson::to_bson(&redacted.content)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
+        let unsigned = match &redacted.unsigned {
+            Some(value) => Some(
+                mongodb::bson::to_bson(value)
+                    .map_err(|error| StorageError::Internal(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let mut set = doc! { "content": content.clone() };
+        if let Some(unsigned) = unsigned {
+            set.insert("unsigned", unsigned);
+        }
+        let result = events(db)
+            .update_one(
+                doc! { "event_id": &redacted.event_id },
+                doc! { "$set": set },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            return Err(StorageError::NotFound);
+        }
+        if let Some(state_key) = &redacted.state_key {
+            // Ignore stale state events: only the current event for this slot
+            // can update the cached room/member projections.
+            let state_result = db
+                .collection::<Document>("room_state")
+                .update_one(
+                    doc! {
+                        "room_id": &redacted.room_id,
+                        "event_type": &redacted.event_type,
+                        "state_key": state_key,
+                        "event_id": &redacted.event_id,
+                    },
+                    doc! { "$set": { "content": content.clone() } },
+                )
+                .await?;
+            if state_result.matched_count > 0 {
+                match redacted.event_type.as_str() {
+                    "m.room.member" => {
+                        let display = redacted.content.get("displayname").and_then(|v| v.as_str());
+                        let avatar = redacted.content.get("avatar_url").and_then(|v| v.as_str());
+                        db.collection::<Document>("room_members")
+                            .update_one(
+                                doc! { "room_id": &redacted.room_id, "user_id": state_key },
+                                doc! { "$set": { "display_name": display, "avatar_url": avatar } },
+                            )
+                            .await?;
+                    }
+                    "m.room.name" | "m.room.topic" | "m.room.canonical_alias" => {
+                        let (field, content_field) = match redacted.event_type.as_str() {
+                            "m.room.name" => ("name", "name"),
+                            "m.room.topic" => ("topic", "topic"),
+                            _ => ("canonical_alias", "alias"),
+                        };
+                        let value = redacted.content.get(content_field).and_then(|v| v.as_str());
+                        let mut set = Document::new();
+                        set.insert(field, value);
+                        db.collection::<Document>("rooms")
+                            .update_one(doc! { "room_id": &redacted.room_id }, doc! { "$set": set })
+                            .await?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -23,15 +23,17 @@ pub async fn ping_appservice(
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(BicerinError::Unauthorized)?;
 
-    let appservice =
-        bicerin_storage::appservice::get_appservice_by_as_token(&state.pool, as_token)
-            .await
-            .map_err(|_| BicerinError::Forbidden)?;
+    let appservice = bicerin_storage::appservice::get_appservice_by_as_token(&state.pool, as_token)
+        .await
+        .map_err(|_| BicerinError::Forbidden)?;
     if appservice.id != appservice_id {
         return Err(BicerinError::Forbidden);
     }
 
-    let url = format!("{}/_matrix/app/v1/ping", appservice.url.trim_end_matches('/'));
+    let url = format!(
+        "{}/_matrix/app/v1/ping",
+        appservice.url.trim_end_matches('/')
+    );
     let start = std::time::Instant::now();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))

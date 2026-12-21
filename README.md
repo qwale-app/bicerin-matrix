@@ -8,6 +8,13 @@ Bicerin is an early-stage, purpose-built [Matrix](https://matrix.org) homeserver
 
 Bicerin was inspired by Beeper's proprietary hungryserv Matrix server used for their commercial Beeper app.
 
+## Documentation
+
+- [`DOCS.md`](./DOCS.md) — architecture, configuration, and API reference.
+- [`BICERIN_MATRIX_API.md`](./BICERIN_MATRIX_API.md) — endpoint compatibility matrix.
+- [`DEPLOYMENT_PLAN.md`](./DEPLOYMENT_PLAN.md) — production deployment on DigitalOcean with MongoDB Atlas and Caddy.
+- [`TESTING.md`](./TESTING.md) — local testing notes and bridge setup.
+
 ## Why "unfederated"?
 
 Federation is the single biggest source of complexity in a general Matrix homeserver: state resolution across servers you don't trust, retry queues, signing, backfill, ACLs, etc. Bicerin removes all of that by assuming every room, user, and device is local to the server. What's left is a much simpler core, that significantly improves performance and ease-of-use for bridge-heavy applications.
@@ -16,23 +23,27 @@ Federation is the single biggest source of complexity in a general Matrix homese
 
 Bicerin's storage layer (`bicerin-storage`) is backend-agnostic: it supports both **PostgreSQL** and **MongoDB**. Pick one per deployment via the `database.backend` setting; nothing else about the API or setup changes.
 
+Bicerin uses an in-process lock to reserve stream IDs in order. Run **one Bicerin process per database** until a shared stream lock and user sharding are implemented. Running multiple instances against the same database can produce out-of-order stream IDs and missed long-poll wakeups.
+
 ## Project layout
 
 ```text
 Cargo.toml               # workspace definition
-migrations/               # SQL schema for the Postgres backend (run automatically on startup)
+migrations/              # SQL schema for the Postgres backend (run automatically on startup)
 crates/
   bicerin-server/          # binary: config load, DB pool, migrations, HTTP server startup
   bicerin-http/             # Axum routes for the Matrix Client-Server API
   bicerin-auth/             # access tokens, password hashing, auth middleware
   bicerin-rooms/            # room creation, membership, state, power levels
-  bicerin-events/           # event validation, persistence, relations
+  bicerin-events/           # event validation, persistence, relations, push rules
   bicerin-sync/             # /sync token handling, filters, room-update pub/sub
   bicerin-media/            # local-disk media upload/download
   bicerin-storage/          # storage abstraction (Store) with PostgreSQL (sqlx) and MongoDB backends
   bicerin-types/             # shared/Ruma-based ID and event types
-  bicerin-config/           # configuration loading (file + env vars)
+  bicerin-config/           # configuration loading (file + env vars) and validation
   bicerin-error/            # shared error type + Matrix-style error responses
+  bicerin-compat/           # live compatibility probes
+  bicerin-loadgen/          # load generator
 ```
 
 ## Prerequisites
@@ -84,8 +95,8 @@ cargo build --workspace
 ### 4. Configure
 
 Bicerin is configured via environment variables prefixed with `BICERIN__`
-(double underscore separates sections from fields), or an optional config
-file. The minimum you'll usually want to set:
+(double underscore separates sections from fields), or a config file passed
+with `--config <path>`. The minimum you'll usually want to set:
 
 **PostgreSQL** (default backend):
 
@@ -107,15 +118,27 @@ $env:BICERIN__MATRIX__REGISTRATION_ENABLED = "true"
 
 (Registration is **disabled by default** — you must opt in explicitly.)
 
+Configuration notes:
+
+- The default listen address is `127.0.0.1:8448` (loopback only). Put a TLS reverse proxy in front of Bicerin for remote access, or set `server.bind` explicitly.
+- A config file passed with `--config` must exist. Configuration validation rejects unknown fields, unknown database backends, and unimplemented S3 media settings.
+- Use the same server name for `server.server_name` and `matrix.server_name`.
+- `[push] allow_private_gateways` defaults to `false`; keep it false in production so users cannot make the server send push requests to loopback or private network addresses. `[push] max_attempts` defaults to `10`.
+- `[rate_limiting] trusted_proxies` lists reverse-proxy IPs/CIDRs whose `X-Forwarded-For` header is trusted. Leave it empty when clients connect directly.
+- Metrics (`/_bicerin/metrics`) and admin management routes require the admin token. Set `admin.api_token` or `BICERIN__ADMIN__API_TOKEN`. The shared-secret registration routes (`/_bicerin/admin/register*`) use `matrix.registration_shared_secret` instead. Health (`/_bicerin/health`) is public and checks the database.
+
+See [`DOCS.md`](./DOCS.md#configuration-reference) for all settings and defaults.
+
 ### 5. Run
 
 ```powershell
 cargo run -p bicerin-server
 ```
 
-On startup, Bicerin connects to the configured datastore and prepares its
-schema — SQL migrations from `migrations/` for Postgres, or index/counter
-setup for MongoDB — then starts listening (default `0.0.0.0:8448`).
+On startup, Bicerin connects to the configured datastore, validates the
+configuration and signing key, prepares its schema (SQL migrations from
+`migrations/` for Postgres, or index/counter setup for MongoDB), and starts
+listening on `127.0.0.1:8448` by default.
 
 Optionally point at a config file instead of/in addition to env vars:
 
@@ -134,12 +157,18 @@ curl http://localhost:8448/_matrix/client/versions
 # Register a user (registration must be enabled, see above)
 curl -X POST http://localhost:8448/_matrix/client/v3/register `
   -H "Content-Type: application/json" `
-  -d '{\"username\":\"alice\",\"password\":\"correct horse battery staple\"}'
-# -> 401 with a UIA challenge; re-send with "auth": {"type": "m.login.dummy"}
+  -d '{"username":"alice","password":"correct horse battery staple"}'
+# -> 401 with a UIA challenge containing a session id.
+# Re-send with "auth": {"type": "m.login.dummy", "session": "<session>"}.
 ```
+
+Passwords must be 8 to 256 characters long. Public registration and other
+account-security operations use User-Interactive Auth (UIA).
 
 ## Deployment
 
 For a production deployment using a DigitalOcean Droplet, MongoDB Atlas,
 Caddy-managed TLS, and GitHub Release-triggered CI/CD, see
-[DigitalOcean and MongoDB Atlas deployment](DEPLOYMENT_DIGITALOCEAN_ATLAS.md).
+[DigitalOcean and MongoDB Atlas deployment](DEPLOYMENT_PLAN.md).
+That guide includes the hardening checklist, health check, rollback steps,
+and the breaking changes to review before upgrading an existing deployment.

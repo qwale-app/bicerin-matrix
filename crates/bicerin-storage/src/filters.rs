@@ -97,15 +97,27 @@ pub async fn upsert_receipt(store: &Store, record: &RoomReceiptRecord) -> Storag
                 "receipt_type": &record.receipt_type,
                 "thread_id": &record.thread_id,
             };
-            if collection
-                .find_one(identity.clone())
-                .await?
-                .is_some_and(|existing| existing.stream_id >= record.stream_id)
-            {
-                return Ok(());
-            }
+            let cond = mongodb::bson::doc! {
+                "$lt": [ { "$ifNull": ["$stream_id", -1i64] }, record.stream_id ]
+            };
+            let timestamp = mongodb::bson::to_bson(&record.timestamp)
+                .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
+            let updated_at = mongodb::bson::DateTime::from_chrono(record.updated_at);
             collection
-                .replace_one(identity, record)
+                .update_one(
+                    identity,
+                    vec![mongodb::bson::doc! { "$set": {
+                        "room_id": &record.room_id,
+                        "user_id": &record.user_id,
+                        "receipt_type": &record.receipt_type,
+                        "thread_id": &record.thread_id,
+                        "event_id": { "$cond": [cond.clone(), &record.event_id, "$event_id"] },
+                        "event_stream_id": { "$cond": [cond.clone(), record.event_stream_id, { "$ifNull": ["$event_stream_id", 0i64] }] },
+                        "stream_id": { "$cond": [cond.clone(), record.stream_id, { "$ifNull": ["$stream_id", 0i64] }] },
+                        "timestamp": { "$cond": [cond.clone(), timestamp, "$timestamp"] },
+                        "updated_at": { "$cond": [cond, updated_at, "$updated_at"] },
+                    } }],
+                )
                 .upsert(true)
                 .await?;
             Ok(())

@@ -61,6 +61,14 @@ impl RoomService {
             server_name
         );
         let now_ts = chrono::Utc::now().timestamp_millis();
+        let (display_name, avatar_url) = user_profile(&self.store, user_id).await;
+        let mut content = json!({"membership": "join"});
+        if let Some(display_name) = &display_name {
+            content["displayname"] = json!(display_name);
+        }
+        if let Some(avatar_url) = &avatar_url {
+            content["avatar_url"] = json!(avatar_url);
+        }
 
         let event = EventRecord {
             event_id: event_id.clone(),
@@ -71,7 +79,7 @@ impl RoomService {
             event_type: "m.room.member".to_string(),
             state_key: Some(user_id.to_string()),
             room_version: room.room_version,
-            content: json!({"membership": "join"}),
+            content: content.clone(),
             unsigned: None,
             redacts: None,
             depth: 0,
@@ -90,8 +98,8 @@ impl RoomService {
                 room_id: room_id.to_string(),
                 user_id: user_id.to_string(),
                 membership: "join".to_string(),
-                display_name: None,
-                avatar_url: None,
+                display_name,
+                avatar_url,
                 sender: user_id.to_string(),
                 event_id: event_id.clone(),
                 stream_id,
@@ -221,6 +229,27 @@ impl RoomService {
         server_name: &str,
         stream_id: i64,
     ) -> BicerinResult<String> {
+        self.invite_user_with_options(
+            room_id,
+            inviter_id,
+            invitee_id,
+            server_name,
+            stream_id,
+            false,
+        )
+        .await
+    }
+
+    pub async fn invite_user_with_options(
+        &self,
+        room_id: &str,
+        inviter_id: &str,
+        invitee_id: &str,
+        server_name: &str,
+        stream_id: i64,
+        is_direct: bool,
+    ) -> BicerinResult<String> {
+        validate_local_user_id(invitee_id, server_name)?;
         let room = bicerin_storage::rooms::get_room(&self.store, room_id)
             .await
             .map_err(|_| BicerinError::NotFound)?;
@@ -262,6 +291,17 @@ impl RoomService {
             server_name
         );
         let now_ts = chrono::Utc::now().timestamp_millis();
+        let (display_name, avatar_url) = user_profile(&self.store, invitee_id).await;
+        let mut content = json!({"membership": "invite"});
+        if let Some(display_name) = &display_name {
+            content["displayname"] = json!(display_name);
+        }
+        if let Some(avatar_url) = &avatar_url {
+            content["avatar_url"] = json!(avatar_url);
+        }
+        if is_direct {
+            content["is_direct"] = json!(true);
+        }
 
         let event = EventRecord {
             event_id: event_id.clone(),
@@ -272,7 +312,7 @@ impl RoomService {
             event_type: "m.room.member".to_string(),
             state_key: Some(invitee_id.to_string()),
             room_version: room.room_version,
-            content: json!({"membership": "invite"}),
+            content: content.clone(),
             unsigned: None,
             redacts: None,
             depth: 0,
@@ -291,8 +331,8 @@ impl RoomService {
                 room_id: room_id.to_string(),
                 user_id: invitee_id.to_string(),
                 membership: "invite".to_string(),
-                display_name: None,
-                avatar_url: None,
+                display_name,
+                avatar_url,
                 sender: inviter_id.to_string(),
                 event_id: event_id.clone(),
                 stream_id,
@@ -333,7 +373,14 @@ impl RoomService {
         stream_id: i64,
     ) -> BicerinResult<String> {
         self.moderate_membership(
-            room_id, sender_id, target_user_id, "leave", "kick", reason, server_name, stream_id,
+            room_id,
+            sender_id,
+            target_user_id,
+            "leave",
+            "kick",
+            reason,
+            server_name,
+            stream_id,
         )
         .await
     }
@@ -348,7 +395,14 @@ impl RoomService {
         stream_id: i64,
     ) -> BicerinResult<String> {
         self.moderate_membership(
-            room_id, sender_id, target_user_id, "ban", "ban", reason, server_name, stream_id,
+            room_id,
+            sender_id,
+            target_user_id,
+            "ban",
+            "ban",
+            reason,
+            server_name,
+            stream_id,
         )
         .await
     }
@@ -363,11 +417,19 @@ impl RoomService {
         stream_id: i64,
     ) -> BicerinResult<String> {
         self.moderate_membership(
-            room_id, sender_id, target_user_id, "leave", "ban", reason, server_name, stream_id,
+            room_id,
+            sender_id,
+            target_user_id,
+            "leave",
+            "ban",
+            reason,
+            server_name,
+            stream_id,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn moderate_membership(
         &self,
         room_id: &str,
@@ -391,29 +453,26 @@ impl RoomService {
         if sender.membership != "join" {
             return Err(BicerinError::Forbidden);
         }
-        let target = match bicerin_storage::rooms::get_room_member(
-            &self.store,
-            room_id,
-            target_user_id,
-        )
-        .await
-        {
-            Ok(target) => target,
-            // Users can be banned pre-emptively, even if they never joined.
-            Err(StorageError::NotFound) if membership == "ban" => RoomMemberRecord {
-                room_id: room_id.to_string(),
-                user_id: target_user_id.to_string(),
-                membership: "leave".to_string(),
-                display_name: None,
-                avatar_url: None,
-                sender: sender_id.to_string(),
-                event_id: String::new(),
-                stream_id,
-                updated_at: chrono::Utc::now(),
-            },
-            Err(StorageError::NotFound) => return Err(BicerinError::NotFound),
-            Err(error) => return Err(BicerinError::Internal(error.to_string())),
-        };
+        let target =
+            match bicerin_storage::rooms::get_room_member(&self.store, room_id, target_user_id)
+                .await
+            {
+                Ok(target) => target,
+                // Users can be banned pre-emptively, even if they never joined.
+                Err(StorageError::NotFound) if membership == "ban" => RoomMemberRecord {
+                    room_id: room_id.to_string(),
+                    user_id: target_user_id.to_string(),
+                    membership: "leave".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    sender: sender_id.to_string(),
+                    event_id: String::new(),
+                    stream_id,
+                    updated_at: chrono::Utc::now(),
+                },
+                Err(StorageError::NotFound) => return Err(BicerinError::NotFound),
+                Err(error) => return Err(BicerinError::Internal(error.to_string())),
+            };
         match (power_field, target.membership.as_str(), membership) {
             ("kick", "join" | "invite", "leave") => {}
             ("ban", "join" | "invite" | "leave", "ban") => {}
@@ -422,12 +481,8 @@ impl RoomService {
         }
 
         let power_levels = crate::powerlevels::load_power_levels(&self.store, room_id).await?;
-        let required = moderation_required_level(
-            &power_levels,
-            power_field,
-            &target.membership,
-            membership,
-        );
+        let required =
+            moderation_required_level(&power_levels, power_field, &target.membership, membership);
         let sender_level = crate::powerlevels::user_power_level(&power_levels, sender_id);
         let target_level = crate::powerlevels::user_power_level(&power_levels, target_user_id);
         if sender_level < required || sender_level <= target_level {
@@ -495,6 +550,138 @@ impl RoomService {
     }
 }
 
+async fn user_profile(
+    store: &bicerin_storage::Store,
+    user_id: &str,
+) -> (Option<String>, Option<String>) {
+    match bicerin_storage::users::get_user(store, user_id).await {
+        Ok(user) => (user.display_name, user.avatar_url),
+        Err(StorageError::NotFound) => (None, None),
+        Err(error) => {
+            tracing::warn!(error = %error, user_id, "failed to load user profile");
+            (None, None)
+        }
+    }
+}
+
+fn validate_local_user_id(user_id: &str, server_name: &str) -> BicerinResult<()> {
+    if !user_id.starts_with('@')
+        || user_id.len() > 255
+        || user_id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_INVALID_PARAM".into(),
+            error: "invalid user_id".into(),
+        });
+    }
+    let Some((localpart, server)) = user_id[1..].split_once(':') else {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_INVALID_PARAM".into(),
+            error: "invalid user_id".into(),
+        });
+    };
+    if localpart.is_empty() || server != server_name {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_INVALID_PARAM".into(),
+            error: "this server only supports local user IDs".into(),
+        });
+    }
+    Ok(())
+}
+
+impl RoomService {
+    /// Updates the member state event for a user in every room they joined.
+    /// Returns `(room_id, stream_id)` pairs so the caller can wake sync.
+    pub async fn update_member_profile(
+        &self,
+        user_id: &str,
+        display_name: Option<&str>,
+        avatar_url: Option<&str>,
+        server_name: &str,
+    ) -> BicerinResult<Vec<(String, i64)>> {
+        let room_ids = bicerin_storage::rooms::get_joined_rooms(&self.store, user_id)
+            .await
+            .map_err(|error| BicerinError::Internal(error.to_string()))?;
+        let mut changed = Vec::new();
+        for room_id in room_ids {
+            let Ok(room) = bicerin_storage::rooms::get_room(&self.store, &room_id).await else {
+                continue;
+            };
+            let event_id = format!(
+                "${}:{}",
+                uuid::Uuid::new_v4().to_string().replace('-', ""),
+                server_name
+            );
+            let mut content = json!({"membership": "join"});
+            if let Some(display_name) = display_name {
+                content["displayname"] = json!(display_name);
+            }
+            if let Some(avatar_url) = avatar_url {
+                content["avatar_url"] = json!(avatar_url);
+            }
+            let now = chrono::Utc::now();
+            let reservation = bicerin_storage::events::reserve_stream_id(&self.store)
+                .await
+                .map_err(|error| BicerinError::Internal(error.to_string()))?;
+            let stream_id = reservation.id();
+            let event = EventRecord {
+                event_id: event_id.clone(),
+                room_id: room_id.clone(),
+                sender: user_id.to_string(),
+                stream_id,
+                origin_server_ts: now.timestamp_millis(),
+                event_type: "m.room.member".to_string(),
+                state_key: Some(user_id.to_string()),
+                room_version: room.room_version,
+                content: content.clone(),
+                unsigned: None,
+                redacts: None,
+                depth: 0,
+                auth_events: vec![],
+                prev_events: vec![],
+                created_at: now,
+            };
+            bicerin_storage::events::insert_event_with_relation(&self.store, &event, None)
+                .await
+                .map_err(|error| BicerinError::Internal(error.to_string()))?;
+            bicerin_storage::rooms::upsert_room_member(
+                &self.store,
+                &RoomMemberRecord {
+                    room_id: room_id.clone(),
+                    user_id: user_id.to_string(),
+                    membership: "join".to_string(),
+                    display_name: display_name.map(str::to_string),
+                    avatar_url: avatar_url.map(str::to_string),
+                    sender: user_id.to_string(),
+                    event_id: event_id.clone(),
+                    stream_id,
+                    updated_at: now,
+                },
+            )
+            .await
+            .map_err(|error| BicerinError::Internal(error.to_string()))?;
+            bicerin_storage::rooms::upsert_room_state(
+                &self.store,
+                &RoomStateRecord {
+                    room_id: room_id.clone(),
+                    event_type: "m.room.member".to_string(),
+                    state_key: user_id.to_string(),
+                    event_id,
+                    content,
+                    sender: user_id.to_string(),
+                    stream_id,
+                    updated_at: now,
+                },
+            )
+            .await
+            .map_err(|error| BicerinError::Internal(error.to_string()))?;
+            drop(reservation);
+            changed.push((room_id, stream_id));
+        }
+        Ok(changed)
+    }
+}
+
 fn moderation_required_level(
     power_levels: &serde_json::Value,
     power_field: &str,
@@ -508,12 +695,9 @@ fn moderation_required_level(
             .unwrap_or(50)
     };
 
-    let required = field_level(power_field);
-    if current_membership == "ban" && requested_membership == "leave" {
-        required.max(field_level("kick"))
-    } else {
-        required
-    }
+    let _ = current_membership;
+    let _ = requested_membership;
+    field_level(power_field)
 }
 
 #[cfg(test)]
@@ -522,10 +706,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn unbanning_requires_both_ban_and_kick_levels() {
-        let levels = json!({"ban": 75, "kick": 50});
-        assert_eq!(moderation_required_level(&levels, "ban", "ban", "leave"), 75);
-        assert_eq!(moderation_required_level(&levels, "ban", "join", "ban"), 75);
-        assert_eq!(moderation_required_level(&levels, "kick", "join", "leave"), 50);
+    fn unbanning_requires_only_the_ban_level() {
+        let levels = json!({"ban": 20, "kick": 75});
+        assert_eq!(
+            moderation_required_level(&levels, "ban", "ban", "leave"),
+            20
+        );
+        assert_eq!(moderation_required_level(&levels, "ban", "join", "ban"), 20);
+        assert_eq!(
+            moderation_required_level(&levels, "kick", "join", "leave"),
+            75
+        );
     }
 }

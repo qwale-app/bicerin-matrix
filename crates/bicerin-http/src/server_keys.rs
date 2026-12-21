@@ -2,13 +2,16 @@
 //!
 //! Bicerin is single-tenant/unfederated today, but still generates and
 //! persists a standard Matrix Ed25519 server signing key (Synapse-compatible
-//! on-disk format: `ed25519 <key_id_suffix> <base64_unpadded_seed>`) so that
-//! `GET /_matrix/key/v2/server` works for any tooling that expects it, and so
-//! a future federation milestone has a stable identity to build on.
+//! on-disk format: `ed25519 <key_id_suffix> <base64_unpadded_seed>`).
+//!
+//! Loading is fail-closed: only a missing file is generated. A file that
+//! exists but cannot be read or parsed is an error, because silently replacing
+//! it changes the server identity.
 
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 pub struct ServerSigningKey {
@@ -18,12 +21,19 @@ pub struct ServerSigningKey {
 
 impl ServerSigningKey {
     pub fn load_or_generate(path: &str) -> std::io::Result<Self> {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            if let Some(key) = Self::parse(&contents) {
-                return Ok(key);
-            }
+        match std::fs::read_to_string(path) {
+            Ok(contents) => Self::parse(&contents).ok_or_else(|| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("signing key file {path} is corrupt or has an invalid format"),
+                )
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::generate_new(path),
+            Err(error) => Err(error),
         }
+    }
 
+    fn generate_new(path: &str) -> std::io::Result<Self> {
         let mut seed = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut seed);
         let signing_key = SigningKey::from_bytes(&seed);
@@ -31,22 +41,60 @@ impl ServerSigningKey {
         let contents = format!("ed25519 {} {}\n", suffix, STANDARD_NO_PAD.encode(seed));
 
         if let Some(parent) = Path::new(path).parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        std::fs::write(path, contents)?;
 
-        Ok(Self {
-            key_id: format!("ed25519:{}", suffix),
-            signing_key,
-        })
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(path) {
+            Ok(mut file) => {
+                file.write_all(contents.as_bytes())?;
+                file.sync_all()?;
+                Ok(Self {
+                    key_id: format!("ed25519:{}", suffix),
+                    signing_key,
+                })
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                // Another process created the file first. Load its key instead
+                // of overwriting it.
+                let contents = std::fs::read_to_string(path)?;
+                Self::parse(&contents).ok_or_else(|| {
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("signing key file {path} is corrupt or has an invalid format"),
+                    )
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn parse(contents: &str) -> Option<Self> {
-        let line = contents.lines().find(|line| line.starts_with("ed25519 "))?;
+        let mut lines = contents.lines().filter(|line| !line.trim().is_empty());
+        let line = lines.next()?;
+        if lines.next().is_some() {
+            return None;
+        }
         let mut parts = line.split_whitespace();
-        parts.next()?;
+        if parts.next()? != "ed25519" {
+            return None;
+        }
         let suffix = parts.next()?;
         let seed_b64 = parts.next()?;
+        if parts.next().is_some()
+            || suffix.is_empty()
+            || !suffix.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
         let seed_bytes = STANDARD_NO_PAD.decode(seed_b64).ok()?;
         let seed: [u8; 32] = seed_bytes.try_into().ok()?;
         Some(Self {
@@ -91,4 +139,32 @@ pub async fn get_server_key(
         state.server_name.clone(): { state.signing_key.key_id.clone(): signature }
     });
     axum::Json(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerSigningKey;
+
+    #[test]
+    fn generates_once_and_reloads_the_same_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "bicerin-signing-key-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("signing.key");
+        let path_str = path.to_string_lossy().to_string();
+
+        let first = ServerSigningKey::load_or_generate(&path_str).expect("generate");
+        let second = ServerSigningKey::load_or_generate(&path_str).expect("reload");
+        assert_eq!(first.key_id, second.key_id);
+        assert_eq!(first.verify_key_base64(), second.verify_key_base64());
+
+        std::fs::write(&path, "not a valid key\n").expect("corrupt key");
+        assert!(ServerSigningKey::load_or_generate(&path_str).is_err());
+        let after = std::fs::read_to_string(&path).expect("read corrupt file");
+        assert_eq!(after, "not a valid key\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

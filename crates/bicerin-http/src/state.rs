@@ -25,7 +25,12 @@ pub struct AppState {
     pub signing_key: Arc<crate::server_keys::ServerSigningKey>,
     pub metrics_handle: Arc<metrics_exporter_prometheus::PrometheusHandle>,
     pub admin_api_token: Option<String>,
+    /// Header name used for request correlation; defaults to `x-request-id` when unset.
+    pub request_id_header: Option<String>,
+    /// Allow push gateways on private/loopback networks. Default false (SSRF protection).
+    pub push_allow_private_gateways: bool,
+    /// Maximum push delivery attempts before a queued push is dropped.
+    pub push_max_attempts: u32,
     /// Single-use nonces for shared-secret registration (`/_bicerin/admin/register`).
     pub registration_nonces: Arc<Mutex<HashMap<String, Instant>>>,
 }
-

@@ -20,7 +20,11 @@ impl SyncToken {
             Some(_) => return None,
             None => token,
         };
-        position.parse().ok().map(SyncToken)
+        position
+            .parse::<i64>()
+            .ok()
+            .filter(|position| *position >= 0)
+            .map(SyncToken)
     }
 
     pub fn position(&self) -> i64 {
@@ -39,8 +43,8 @@ mod tests {
     use super::SyncToken;
 
     #[test]
-    fn sync_tokens_round_trip_nonnegative_and_negative_positions() {
-        for position in [-1, 0, 42] {
+    fn sync_tokens_round_trip_nonnegative_positions() {
+        for position in [0, 42, 9_223_372_036_854_775_807] {
             let token = SyncToken::new(position);
             assert_eq!(token.to_string(), format!("s{position}"));
             assert_eq!(SyncToken::parse(&token.to_string()), Some(token));
@@ -48,8 +52,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_token_parser_rejects_malformed_tokens() {
-        for input in ["", "42", "t42", "s", "s4x", "ss4"] {
+    fn sync_token_parser_rejects_malformed_and_negative_tokens() {
+        for input in ["", "42", "t42", "s", "s4x", "ss4", "s-1", "s-1~batch"] {
             assert_eq!(
                 SyncToken::parse(input),
                 None,

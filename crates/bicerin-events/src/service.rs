@@ -24,9 +24,9 @@ impl EventService {
         self
     }
 
-    /// Sends a message event. `timestamp_ms` is the application-service "timestamp massaging" value: when given
-    /// (and not in the future) it becomes the event's `origin_server_ts`, which lets bridges backfill history with
-    /// the original send times.
+    /// Sends a message event. `timestamp_ms` is application-service timestamp
+    /// massaging: when given (and not in the future) it becomes the event's
+    /// `origin_server_ts`, which lets bridges backfill history.
     pub async fn send_event(
         &self,
         room_id: &str,
@@ -39,6 +39,12 @@ impl EventService {
         crate::validation::validate_room_id(room_id)?;
         crate::validation::validate_event_type(event_type)?;
         crate::validation::validate_event_content(&content)?;
+        if crate::validation::is_state_event_type(event_type) {
+            return Err(BicerinError::MatrixError {
+                errcode: "M_INVALID_PARAM".into(),
+                error: format!("{event_type} is a state event and must use the state API"),
+            });
+        }
         let member = bicerin_storage::rooms::get_room_member(&self.store, room_id, sender)
             .await
             .map_err(|_| BicerinError::Forbidden)?;
@@ -66,8 +72,7 @@ impl EventService {
             self.server_name
         );
 
-        // Retention: history older than the configured age is acknowledged but not stored, so a bridge's backfill
-        // of old messages doesn't fill the database.
+        // Retention: history older than the configured age is acknowledged but not stored.
         if let Some(max_age) = self.max_event_age_ms {
             if origin_server_ts < now_ms - max_age {
                 let stream_id = bicerin_storage::events::get_current_stream_position(&self.store)
@@ -78,15 +83,12 @@ impl EventService {
             }
         }
 
-        let stream_id = bicerin_storage::events::get_next_stream_id(&self.store)
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-
-        let event = EventRecord {
+        let now = chrono::Utc::now();
+        let mut event = EventRecord {
             event_id: event_id.clone(),
             room_id: room_id.to_string(),
             sender: sender.to_string(),
-            stream_id,
+            stream_id: 0,
             origin_server_ts,
             event_type: event_type.to_string(),
             state_key: None,
@@ -97,21 +99,36 @@ impl EventService {
             depth: 0,
             auth_events: vec![],
             prev_events: vec![],
-            created_at: chrono::Utc::now(),
+            created_at: now,
         };
+        let relation = crate::relations::relation_for_event(&event)?;
+        if let Some(relation) = &relation {
+            crate::relations::validate_relation(&self.store, relation).await?;
+        }
 
-        bicerin_storage::events::insert_event(&self.store, &event)
+        let stream_id;
+        {
+            let reservation = bicerin_storage::events::reserve_stream_id(&self.store)
+                .await
+                .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            stream_id = reservation.id();
+            event.stream_id = stream_id;
+            bicerin_storage::events::insert_event_with_relation(
+                &self.store,
+                &event,
+                relation.as_ref(),
+            )
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        }
 
-        crate::relations::index_relations(&self.store, &event).await;
-        // Bridge and push fan-out must not delay the sender's response.
-        let (store, server_name, fanout_event) =
-            (self.store.clone(), self.server_name.clone(), event);
-        tokio::spawn(async move {
-            crate::appservice_dispatch::dispatch(&store, &server_name, &fanout_event).await;
-            crate::push_dispatch::dispatch(&store, &fanout_event).await;
-        });
+        // Persist bridge and push work before acknowledging the send. The
+        // dispatch functions write durable queue rows; awaiting them avoids
+        // losing work on a crash immediately after the response.
+        tokio::join!(
+            crate::appservice_dispatch::dispatch(&self.store, &self.server_name, &event),
+            crate::push_dispatch::dispatch(&self.store, &event),
+        );
 
         tracing::debug!(event_id = %event_id, room_id = %room_id, event_type = %event_type, stream_id = stream_id, "event persisted");
 
@@ -126,6 +143,7 @@ impl EventService {
         reason: Option<&str>,
     ) -> BicerinResult<(String, i64)> {
         crate::validation::validate_room_id(room_id)?;
+        crate::validation::validate_event_id(target_event_id)?;
         let member = bicerin_storage::rooms::get_room_member(&self.store, room_id, sender)
             .await
             .map_err(|_| BicerinError::Forbidden)?;
@@ -156,9 +174,6 @@ impl EventService {
         let room = bicerin_storage::rooms::get_room(&self.store, room_id)
             .await
             .map_err(|_| BicerinError::NotFound)?;
-        let stream_id = bicerin_storage::events::get_next_stream_id(&self.store)
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
         let event_id = format!(
             "${}:{}",
             uuid::Uuid::new_v4().to_string().replace('-', ""),
@@ -168,35 +183,69 @@ impl EventService {
             Some(reason) if !reason.is_empty() => serde_json::json!({ "reason": reason }),
             _ => serde_json::json!({}),
         };
-        let event = EventRecord {
+        let now = chrono::Utc::now();
+
+        let redacted_content = crate::redaction::redact_content(
+            &target.event_type,
+            &target.content,
+            &target.room_version,
+        );
+
+        let stream_id;
+        let mut redaction_event = EventRecord {
             event_id: event_id.clone(),
             room_id: room_id.to_string(),
             sender: sender.to_string(),
-            stream_id,
-            origin_server_ts: chrono::Utc::now().timestamp_millis(),
+            stream_id: 0,
+            origin_server_ts: now.timestamp_millis(),
             event_type: "m.room.redaction".to_string(),
             state_key: None,
-            room_version: room.room_version,
+            room_version: room.room_version.clone(),
             content,
             unsigned: None,
             redacts: Some(target_event_id.to_string()),
             depth: 0,
             auth_events: vec![],
             prev_events: vec![],
-            created_at: chrono::Utc::now(),
+            created_at: now,
         };
 
-        bicerin_storage::events::insert_event(&self.store, &event)
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-        bicerin_storage::events::redact_event_content(&self.store, target_event_id)
+        {
+            let reservation = bicerin_storage::events::reserve_stream_id(&self.store)
+                .await
+                .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            stream_id = reservation.id();
+            redaction_event.stream_id = stream_id;
+            bicerin_storage::events::insert_event_with_relation(
+                &self.store,
+                &redaction_event,
+                None,
+            )
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-        let (store, server_name) = (self.store.clone(), self.server_name.clone());
-        tokio::spawn(async move {
-            crate::appservice_dispatch::dispatch(&store, &server_name, &event).await;
-        });
+            let mut redacted_target = target.clone();
+            redacted_target.content = redacted_content.clone();
+            let redacted_because = crate::redaction::client_event_json(&redaction_event);
+            let mut unsigned = redacted_target
+                .unsigned
+                .take()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            unsigned.insert("redacted_because".to_string(), redacted_because.clone());
+            redacted_target.unsigned = Some(Value::Object(unsigned));
+
+            bicerin_storage::events::apply_redaction(
+                &self.store,
+                &redacted_target,
+                &redaction_event,
+            )
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        }
+
+        crate::appservice_dispatch::dispatch(&self.store, &self.server_name, &redaction_event)
+            .await;
 
         Ok((event_id, stream_id))
     }
@@ -218,10 +267,11 @@ impl EventService {
             ));
         }
         crate::validation::validate_state_key_sender(sender, state_key)?;
-        if event_type == "m.room.encryption" && !state_key.is_empty() {
-            return Err(BicerinError::BadRequest(
-                "m.room.encryption must use an empty state key".into(),
-            ));
+        if crate::validation::requires_empty_state_key(event_type) && !state_key.is_empty() {
+            return Err(BicerinError::MatrixError {
+                errcode: "M_INVALID_PARAM".into(),
+                error: format!("{event_type} must use an empty state key"),
+            });
         }
         let member = bicerin_storage::rooms::get_room_member(&self.store, room_id, sender)
             .await
@@ -245,22 +295,18 @@ impl EventService {
             return Err(BicerinError::Forbidden);
         }
 
-        let stream_id = bicerin_storage::events::get_next_stream_id(&self.store)
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-
         let event_id = format!(
             "${}:{}",
             uuid::Uuid::new_v4().to_string().replace('-', ""),
             self.server_name
         );
-
-        let event = EventRecord {
+        let now = chrono::Utc::now();
+        let mut event = EventRecord {
             event_id: event_id.clone(),
             room_id: room_id.to_string(),
             sender: sender.to_string(),
-            stream_id,
-            origin_server_ts: chrono::Utc::now().timestamp_millis(),
+            stream_id: 0,
+            origin_server_ts: now.timestamp_millis(),
             event_type: event_type.to_string(),
             state_key: Some(state_key.to_string()),
             room_version: room.room_version,
@@ -270,33 +316,49 @@ impl EventService {
             depth: 0,
             auth_events: vec![],
             prev_events: vec![],
-            created_at: chrono::Utc::now(),
+            created_at: now,
         };
+        let relation = crate::relations::relation_for_event(&event)?;
+        if let Some(relation) = &relation {
+            crate::relations::validate_relation(&self.store, relation).await?;
+        }
 
-        bicerin_storage::events::insert_event(&self.store, &event)
+        let stream_id;
+        {
+            let reservation = bicerin_storage::events::reserve_stream_id(&self.store)
+                .await
+                .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            stream_id = reservation.id();
+            event.stream_id = stream_id;
+            bicerin_storage::events::insert_event_with_relation(
+                &self.store,
+                &event,
+                relation.as_ref(),
+            )
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-        bicerin_storage::rooms::upsert_room_state(
-            &self.store,
-            &bicerin_storage::rooms::RoomStateRecord {
-                room_id: room_id.to_string(),
-                event_type: event_type.to_string(),
-                state_key: state_key.to_string(),
-                event_id: event_id.clone(),
-                content,
-                sender: sender.to_string(),
-                stream_id,
-                updated_at: chrono::Utc::now(),
-            },
-        )
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            bicerin_storage::rooms::upsert_room_state(
+                &self.store,
+                &bicerin_storage::rooms::RoomStateRecord {
+                    room_id: room_id.to_string(),
+                    event_type: event_type.to_string(),
+                    state_key: state_key.to_string(),
+                    event_id: event_id.clone(),
+                    content: content.clone(),
+                    sender: sender.to_string(),
+                    stream_id,
+                    updated_at: now,
+                },
+            )
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-        if event_type == "m.room.encryption" {
-            bicerin_storage::rooms::mark_room_encrypted(&self.store, room_id)
-                .await
-                .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            if event_type == "m.room.encryption" {
+                bicerin_storage::rooms::mark_room_encrypted(&self.store, room_id)
+                    .await
+                    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+            }
         }
 
         crate::appservice_dispatch::dispatch(&self.store, &self.server_name, &event).await;
@@ -308,21 +370,35 @@ impl EventService {
         &self,
         room_id: &str,
         from: Option<i64>,
-        _to: Option<i64>,
+        to: Option<i64>,
         dir: &str,
         limit: i64,
     ) -> BicerinResult<(Vec<EventRecord>, Option<i64>)> {
+        let fetch_limit = limit.clamp(1, 100);
+        let fetch_from = match (from, dir) {
+            (Some(token), _) => token,
+            (None, "f") => 0,
+            (None, _) => i64::MAX,
+        };
         let events = bicerin_storage::events::get_events_in_room(
             &self.store,
             room_id,
-            from.unwrap_or(i64::MAX),
-            limit,
+            fetch_from,
+            fetch_limit,
             dir,
         )
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-        let end_token = events.last().map(|e| e.stream_id);
-        Ok((events, end_token))
+        let filtered: Vec<EventRecord> = events
+            .into_iter()
+            .filter(|event| match (dir, to) {
+                ("b", Some(to)) => event.stream_id > to,
+                ("f", Some(to)) => event.stream_id < to,
+                _ => true,
+            })
+            .collect();
+        let end_token = filtered.last().map(|e| e.stream_id);
+        Ok((filtered, end_token))
     }
 }

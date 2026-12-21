@@ -90,7 +90,7 @@ mod pg {
         pool: &sqlx::PgPool,
         record: &DeviceKeyChangeRecord,
     ) -> StorageResult<()> {
-        sqlx::query("INSERT INTO device_key_changes(user_id,stream_id,change_type,created_at) VALUES($1,$2,$3,$4)").bind(&record.user_id).bind(record.stream_id).bind(&record.change_type).bind(record.created_at).execute(pool).await?;
+        sqlx::query("INSERT INTO device_key_changes(user_id,stream_id,change_type,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(&record.user_id).bind(record.stream_id).bind(&record.change_type).bind(record.created_at).execute(pool).await?;
         Ok(())
     }
 
@@ -137,10 +137,15 @@ mod mongo {
         db: &Database,
         record: &DeviceKeyChangeRecord,
     ) -> StorageResult<()> {
-        db.collection::<DeviceKeyChangeRecord>("device_key_changes")
+        match db
+            .collection::<DeviceKeyChangeRecord>("device_key_changes")
             .insert_one(record)
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if crate::db::is_duplicate_key_error(&error) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn get_device_changes(

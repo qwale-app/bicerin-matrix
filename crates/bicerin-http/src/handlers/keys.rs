@@ -8,7 +8,21 @@ use bicerin_error::{BicerinError, BicerinResult};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const MAX_KEY_UPLOAD: usize = 100;
+const MAX_KEY_QUERY_USERS: usize = 100;
+const MAX_KEY_QUERY_DEVICES_PER_USER: usize = 100;
+const MAX_KEY_CLAIM_DEVICES_TOTAL: usize = 1000;
+const MAX_SIGNATURE_KEYS_TOTAL: usize = 500;
+const MAX_KEY_ID_LEN: usize = 255;
+
+fn too_large(message: impl Into<String>) -> BicerinError {
+    BicerinError::MatrixError {
+        errcode: "M_TOO_LARGE".into(),
+        error: message.into(),
+    }
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct KeysUploadBody {
@@ -24,6 +38,21 @@ pub async fn upload_keys(
     State(state): State<AppState>,
     Json(body): Json<KeysUploadBody>,
 ) -> BicerinResult<Json<Value>> {
+    if body.one_time_keys.len() > MAX_KEY_UPLOAD {
+        return Err(too_large(format!(
+            "at most {MAX_KEY_UPLOAD} one-time keys may be uploaded at once"
+        )));
+    }
+    if body.fallback_keys.len() > MAX_KEY_UPLOAD {
+        return Err(too_large(format!(
+            "at most {MAX_KEY_UPLOAD} fallback keys may be uploaded at once"
+        )));
+    }
+
+    // Validate everything first, then write. A bad one-time or fallback key
+    // must not leave a partially updated device key behind.
+    let mut pending_device_key: Option<bicerin_storage::crypto::DeviceKeyRecord> = None;
+    let mut new_device_public_key: Option<String> = None;
     if let Some(device_keys) = body.device_keys {
         validate_device_key_upload(&device_keys, &user.user_id, &user.device_id)?;
         let device_key_id = format!("ed25519:{}", user.device_id);
@@ -32,12 +61,13 @@ pub async fn upload_keys(
             .and_then(Value::as_object)
             .and_then(|keys| keys.get(&device_key_id))
             .and_then(Value::as_str)
-            .expect("device key validation requires an Ed25519 key");
+            .expect("device key validation requires an Ed25519 key")
+            .to_string();
         if !verify_matrix_signature(
             &device_keys,
             &user.user_id,
             &device_key_id,
-            device_public_key,
+            &device_public_key,
         ) {
             return Err(invalid_signature("Device key signature is invalid"));
         }
@@ -45,7 +75,7 @@ pub async fn upload_keys(
             bicerin_storage::cross_signing::get_keys(&state.pool, &user.user_id)
                 .await
                 .map_err(|error| BicerinError::Internal(error.to_string()))?;
-        let device_ids = std::collections::HashSet::from([user.device_id.clone()]);
+        let device_ids = HashSet::from([user.device_id.clone()]);
         if existing_cross_signing
             .iter()
             .any(|key| cross_signing_id_collides(&key.key_json, &device_ids))
@@ -56,6 +86,7 @@ pub async fn upload_keys(
         if let Some(object) = device_keys.as_object_mut() {
             object.remove("unsigned");
         }
+        new_device_public_key = Some(device_public_key);
         let changed = match bicerin_storage::crypto::get_device_keys(
             &state.pool,
             &user.user_id,
@@ -68,101 +99,85 @@ pub async fn upload_keys(
             Err(error) => return Err(BicerinError::Internal(error.to_string())),
         };
         if changed {
-            bicerin_storage::crypto::upsert_device_keys(
-                &state.pool,
-                &bicerin_storage::crypto::DeviceKeyRecord {
-                    user_id: user.user_id.clone(),
-                    device_id: user.device_id.clone(),
-                    key_json: device_keys,
-                    updated_at: chrono::Utc::now(),
-                },
-            )
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-            let stream_id = bicerin_storage::events::get_next_stream_id(&state.pool)
-                .await
-                .map_err(|e| BicerinError::Internal(e.to_string()))?;
-            bicerin_storage::cross_signing::record_device_change(
-                &state.pool,
-                &user.user_id,
-                stream_id,
-                "changed",
-            )
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-            state.sync_bus.notify_all(stream_id);
+            pending_device_key = Some(bicerin_storage::crypto::DeviceKeyRecord {
+                user_id: user.user_id.clone(),
+                device_id: user.device_id.clone(),
+                key_json: device_keys,
+                updated_at: chrono::Utc::now(),
+            });
         }
     }
 
-    let device_signing_key = match bicerin_storage::crypto::get_device_keys(
-        &state.pool,
-        &user.user_id,
-        &user.device_id,
-    )
-    .await
-    {
-        Ok(record) => record
-            .key_json
-            .get("keys")
-            .and_then(Value::as_object)
-            .and_then(|keys| keys.get(&format!("ed25519:{}", user.device_id)))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        Err(bicerin_storage::db::StorageError::NotFound) => None,
-        Err(error) => return Err(BicerinError::Internal(error.to_string())),
+    let device_signing_key = match new_device_public_key {
+        Some(public_key) => Some(public_key),
+        None => match bicerin_storage::crypto::get_device_keys(
+            &state.pool,
+            &user.user_id,
+            &user.device_id,
+        )
+        .await
+        {
+            Ok(record) => record
+                .key_json
+                .get("keys")
+                .and_then(Value::as_object)
+                .and_then(|keys| keys.get(&format!("ed25519:{}", user.device_id)))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            Err(bicerin_storage::db::StorageError::NotFound) => None,
+            Err(error) => return Err(BicerinError::Internal(error.to_string())),
+        },
     };
 
-    if !body.one_time_keys.is_empty() {
-        let records: Vec<_> = body
-            .one_time_keys
-            .into_iter()
-            .map(|(key_id, key_json)| {
-                let (algorithm, _) = split_key_id(&key_id)?;
-                validate_uploaded_key(&key_json, false)?;
-                if (algorithm == "signed_curve25519" || key_json.get("signatures").is_some())
-                    && !device_signing_key.as_deref().is_some_and(|public_key| {
-                        verify_matrix_signature(
-                            &key_json,
-                            &user.user_id,
-                            &format!("ed25519:{}", user.device_id),
-                            public_key,
-                        )
-                    })
-                {
-                    return Err(invalid_signature("One-time key signature is invalid"));
-                }
-                Ok(bicerin_storage::crypto::OneTimeKeyRecord {
-                    user_id: user.user_id.clone(),
-                    device_id: user.device_id.clone(),
-                    key_id,
-                    key_json,
-                    created_at: chrono::Utc::now(),
+    let one_time_records: Vec<_> = body
+        .one_time_keys
+        .into_iter()
+        .map(|(key_id, key_json)| {
+            validate_key_json(&key_json)?;
+            let (algorithm, _) = split_key_id(&key_id)?;
+            validate_uploaded_key(&key_json, false)?;
+            if (algorithm == "signed_curve25519" || key_json.get("signatures").is_some())
+                && !device_signing_key.as_deref().is_some_and(|public_key| {
+                    verify_matrix_signature(
+                        &key_json,
+                        &user.user_id,
+                        &format!("ed25519:{}", user.device_id),
+                        public_key,
+                    )
                 })
+            {
+                return Err(invalid_signature("One-time key signature is invalid"));
+            }
+            Ok(bicerin_storage::crypto::OneTimeKeyRecord {
+                user_id: user.user_id.clone(),
+                device_id: user.device_id.clone(),
+                key_id,
+                key_json,
+                created_at: chrono::Utc::now(),
             })
-            .collect::<BicerinResult<Vec<_>>>()?;
-        bicerin_storage::crypto::insert_one_time_keys(&state.pool, &records)
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    }
+        })
+        .collect::<BicerinResult<Vec<_>>>()?;
 
-    for (key_id, key_json) in body.fallback_keys {
-        let (algorithm, key_id_value) = split_key_id(&key_id)?;
-        validate_uploaded_key(&key_json, true)?;
-        if (algorithm == "signed_curve25519" || key_json.get("signatures").is_some())
-            && !device_signing_key.as_deref().is_some_and(|public_key| {
-                verify_matrix_signature(
-                    &key_json,
-                    &user.user_id,
-                    &format!("ed25519:{}", user.device_id),
-                    public_key,
-                )
-            })
-        {
-            return Err(invalid_signature("Fallback key signature is invalid"));
-        }
-        bicerin_storage::crypto::upsert_fallback_key(
-            &state.pool,
-            &bicerin_storage::crypto::FallbackKeyRecord {
+    let fallback_records: Vec<_> = body
+        .fallback_keys
+        .into_iter()
+        .map(|(key_id, key_json)| {
+            validate_key_json(&key_json)?;
+            let (algorithm, key_id_value) = split_key_id(&key_id)?;
+            validate_uploaded_key(&key_json, true)?;
+            if (algorithm == "signed_curve25519" || key_json.get("signatures").is_some())
+                && !device_signing_key.as_deref().is_some_and(|public_key| {
+                    verify_matrix_signature(
+                        &key_json,
+                        &user.user_id,
+                        &format!("ed25519:{}", user.device_id),
+                        public_key,
+                    )
+                })
+            {
+                return Err(invalid_signature("Fallback key signature is invalid"));
+            }
+            Ok(bicerin_storage::crypto::FallbackKeyRecord {
                 user_id: user.user_id.clone(),
                 device_id: user.device_id.clone(),
                 algorithm: algorithm.to_string(),
@@ -170,10 +185,39 @@ pub async fn upload_keys(
                 key_json,
                 used: false,
                 updated_at: chrono::Utc::now(),
-            },
+            })
+        })
+        .collect::<BicerinResult<Vec<_>>>()?;
+
+    if let Some(device_key) = pending_device_key {
+        let reservation = bicerin_storage::events::reserve_stream_id(&state.pool)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        let stream_id = reservation.id();
+        bicerin_storage::crypto::upsert_device_keys(&state.pool, &device_key)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        bicerin_storage::cross_signing::record_device_change(
+            &state.pool,
+            &user.user_id,
+            stream_id,
+            "changed",
         )
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        drop(reservation);
+        state.sync_bus.notify_all(stream_id);
+    }
+
+    if !one_time_records.is_empty() {
+        bicerin_storage::crypto::insert_one_time_keys(&state.pool, &one_time_records)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    }
+    for record in fallback_records {
+        bicerin_storage::crypto::upsert_fallback_key(&state.pool, &record)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
     }
 
     let counts =
@@ -181,13 +225,17 @@ pub async fn upload_keys(
             .await
             .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-    let unused_fallback_key_types = bicerin_storage::crypto::count_unused_fallback_keys(
-        &state.pool,
-        &user.user_id,
-        &user.device_id,
-    )
-    .await
-    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let mut unused_fallback_key_types: Vec<String> =
+        bicerin_storage::crypto::count_unused_fallback_keys(
+            &state.pool,
+            &user.user_id,
+            &user.device_id,
+        )
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?
+        .into_keys()
+        .collect();
+    unused_fallback_key_types.sort();
     Ok(Json(
         json!({ "one_time_key_counts": counts, "unused_fallback_key_types": unused_fallback_key_types }),
     ))
@@ -199,7 +247,11 @@ fn split_key_id(key_id: &str) -> BicerinResult<(&str, &str)> {
             "key IDs must have the form algorithm:key_id".into(),
         ));
     };
-    if algorithm.is_empty() || id.is_empty() {
+    if algorithm.is_empty()
+        || id.is_empty()
+        || key_id.len() > MAX_KEY_ID_LEN
+        || key_id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(BicerinError::BadRequest(
             "key IDs must have the form algorithm:key_id".into(),
         ));
@@ -207,25 +259,56 @@ fn split_key_id(key_id: &str) -> BicerinResult<(&str, &str)> {
     Ok((algorithm, id))
 }
 
+fn validate_key_identifier(label: &str, value: &str) -> BicerinResult<()> {
+    if value.is_empty()
+        || value.len() > MAX_KEY_ID_LEN
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(BicerinError::BadRequest(format!("invalid {label}")));
+    }
+    Ok(())
+}
+
+fn validate_key_json(key: &Value) -> BicerinResult<()> {
+    const MAX_KEY_JSON_BYTES: usize = 16 * 1024;
+    let size = serde_json::to_vec(key)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX);
+    if size > MAX_KEY_JSON_BYTES {
+        return Err(too_large("uploaded key is too large"));
+    }
+    Ok(())
+}
+
 fn validate_uploaded_key(key: &Value, is_fallback: bool) -> BicerinResult<()> {
     let valid = match key {
-        Value::String(value) => !value.is_empty(),
+        // Plain strings are only valid for unsigned one-time key algorithms.
+        Value::String(value) => !is_fallback && !value.is_empty() && value.len() <= 4096,
         Value::Object(object) => {
-            object
-                .get("key")
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.is_empty())
+            let fallback_ok = if is_fallback {
+                object.get("fallback") == Some(&Value::Bool(true))
+            } else {
+                object.get("fallback") != Some(&Value::Bool(true))
+            };
+            fallback_ok
+                && object
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty() && value.len() <= 4096)
                 && object
                     .get("signatures")
                     .and_then(Value::as_object)
                     .is_some_and(|signatures| {
-                        signatures.values().all(|signature| {
-                            signature.as_object().is_some_and(|keys| {
-                                keys.values().all(|value| value.as_str().is_some())
+                        !signatures.is_empty()
+                            && signatures.values().all(|signature| {
+                                signature.as_object().is_some_and(|keys| {
+                                    !keys.is_empty()
+                                        && keys.values().all(|value| {
+                                            value.as_str().is_some_and(|value| !value.is_empty())
+                                        })
+                                })
                             })
-                        })
                     })
-                && (!is_fallback || object.get("fallback") == Some(&Value::Bool(true)))
         }
         _ => false,
     };
@@ -233,7 +316,7 @@ fn validate_uploaded_key(key: &Value, is_fallback: bool) -> BicerinResult<()> {
         Ok(())
     } else if is_fallback {
         Err(BicerinError::BadRequest(
-            "fallback key must be a string or a signed key object with fallback=true".into(),
+            "fallback key must be a signed key object with fallback=true".into(),
         ))
     } else {
         Err(BicerinError::BadRequest(
@@ -261,13 +344,11 @@ fn validate_device_key_upload(
                     .and_then(Value::as_str)
                     .is_some_and(|value| !value.is_empty())
                     && keys.iter().all(|(key_id, value)| {
-                        key_id
-                            .split_once(':')
-                            .is_some_and(|(algorithm, suffix)| {
-                                !algorithm.is_empty()
-                                    && suffix == device_id
-                                    && value.as_str().is_some_and(|value| !value.is_empty())
-                            })
+                        key_id.split_once(':').is_some_and(|(algorithm, suffix)| {
+                            !algorithm.is_empty()
+                                && suffix == device_id
+                                && value.as_str().is_some_and(|value| !value.is_empty())
+                        })
                     })
             })
         || device_keys
@@ -300,23 +381,45 @@ pub async fn query_keys(
     let mut self_signing_keys = HashMap::new();
     let mut user_signing_keys = HashMap::new();
 
+    if body.device_keys.len() > MAX_KEY_QUERY_USERS {
+        return Err(too_large(format!(
+            "at most {MAX_KEY_QUERY_USERS} users may be queried at once"
+        )));
+    }
+    let mut total_requested_devices = 0usize;
+    for (target_user, device_ids) in &body.device_keys {
+        bicerin_events::validation::validate_user_id(target_user)?;
+        if device_ids.len() > MAX_KEY_QUERY_DEVICES_PER_USER {
+            return Err(too_large(format!(
+                "at most {MAX_KEY_QUERY_DEVICES_PER_USER} devices may be queried per user"
+            )));
+        }
+        total_requested_devices = total_requested_devices.saturating_add(device_ids.len());
+        if total_requested_devices > MAX_KEY_CLAIM_DEVICES_TOTAL {
+            return Err(too_large(format!(
+                "at most {MAX_KEY_CLAIM_DEVICES_TOTAL} devices may be queried at once"
+            )));
+        }
+        for device_id in device_ids {
+            validate_key_identifier("device ID", device_id)?;
+        }
+    }
+
     for (target_user, device_ids) in body.device_keys {
-        let records = if device_ids.is_empty() {
+        // Fetch the user's device keys once, then filter locally. Avoids
+        // running one query per requested device ID.
+        let all_records =
             bicerin_storage::crypto::get_all_device_keys_for_user(&state.pool, &target_user)
                 .await
-                .map_err(|e| BicerinError::Internal(e.to_string()))?
+                .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        let records: Vec<_> = if device_ids.is_empty() {
+            all_records
         } else {
-            let mut out = Vec::new();
-            for device_id in &device_ids {
-                match bicerin_storage::crypto::get_device_keys(&state.pool, &target_user, device_id)
-                    .await
-                {
-                    Ok(record) => out.push(record),
-                    Err(bicerin_storage::db::StorageError::NotFound) => {}
-                    Err(error) => return Err(BicerinError::Internal(error.to_string())),
-                }
-            }
-            out
+            let wanted: HashSet<&str> = device_ids.iter().map(String::as_str).collect();
+            all_records
+                .into_iter()
+                .filter(|record| wanted.contains(record.device_id.as_str()))
+                .collect()
         };
 
         let per_device: HashMap<String, Value> = records
@@ -391,6 +494,31 @@ pub async fn claim_keys(
     Json(body): Json<KeysClaimBody>,
 ) -> BicerinResult<Json<Value>> {
     let mut result: HashMap<String, HashMap<String, Value>> = HashMap::new();
+
+    if body.one_time_keys.len() > MAX_KEY_QUERY_USERS {
+        return Err(too_large(format!(
+            "at most {MAX_KEY_QUERY_USERS} users may be claimed at once"
+        )));
+    }
+    let mut total_devices = 0usize;
+    for (target_user, devices) in &body.one_time_keys {
+        bicerin_events::validation::validate_user_id(target_user)?;
+        if devices.len() > MAX_KEY_QUERY_DEVICES_PER_USER {
+            return Err(too_large(format!(
+                "at most {MAX_KEY_QUERY_DEVICES_PER_USER} devices may be claimed per user"
+            )));
+        }
+        total_devices = total_devices.saturating_add(devices.len());
+        if total_devices > MAX_KEY_CLAIM_DEVICES_TOTAL {
+            return Err(too_large(format!(
+                "at most {MAX_KEY_CLAIM_DEVICES_TOTAL} device claims may be made at once"
+            )));
+        }
+        for (device_id, algorithm) in devices {
+            validate_key_identifier("device ID", device_id)?;
+            validate_key_identifier("key algorithm", algorithm)?;
+        }
+    }
 
     for (target_user, devices) in body.one_time_keys {
         let mut per_device: HashMap<String, Value> = HashMap::new();
@@ -493,29 +621,6 @@ pub async fn upload_device_signing_keys(
             error: "A master cross-signing key must be uploaded before signing keys".into(),
         });
     }
-    let can_upload_without_uia = existing_master.is_none()
-        || request_master.is_some_and(|candidate| {
-            existing_master == Some(candidate)
-                && uploads.iter().all(|(kind, candidate)| {
-                    existing
-                        .iter()
-                        .find(|key| key.key_type == *kind)
-                        .is_some_and(|stored| stored.key_json == *candidate)
-                })
-        });
-    if !can_upload_without_uia
-        && user.device_id != "APPSERVICE"
-        && !valid_password_uia(&state, &user.user_id, body.auth.as_ref()).await?
-    {
-        return Err(BicerinError::UiaRequired(json!({
-            "errcode": "M_UNAUTHORIZED",
-            "error": "Additional authentication is required to replace cross-signing keys",
-            "flows": [{"stages": ["m.login.password"]}],
-            "params": {},
-            "session": uuid::Uuid::new_v4().to_string()
-        })));
-    }
-
     let effective_master = request_master.or(existing_master);
     for (key_type, key) in uploads.iter().filter(|(key_type, _)| *key_type != "master") {
         let Some((master_key_id, master_public_key)) =
@@ -525,12 +630,7 @@ pub async fn upload_device_signing_keys(
                 "{key_type} key requires an uploaded master key"
             )));
         };
-        if !is_signed_by_cross_signing_key(
-            key,
-            &user.user_id,
-            master_key_id,
-            master_public_key,
-        ) {
+        if !is_signed_by_cross_signing_key(key, &user.user_id, master_key_id, master_public_key) {
             return Err(invalid_signature(format!(
                 "{key_type} key must be signed by the user's master key"
             )));
@@ -547,9 +647,14 @@ pub async fn upload_device_signing_keys(
         return Ok(Json(json!({})));
     }
 
-    let stream_id = bicerin_storage::events::get_next_stream_id(&state.pool)
+    // Every mutating cross-signing key upload requires UIA. Appservices are
+    // exempt through the shared helper.
+    crate::uia::require_password_for_user(&state, &user, body.auth.as_ref()).await?;
+
+    let reservation = bicerin_storage::events::reserve_stream_id(&state.pool)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let stream_id = reservation.id();
     for (key_type, key_json) in uploads {
         bicerin_storage::cross_signing::upsert_key(
             &state.pool,
@@ -571,6 +676,7 @@ pub async fn upload_device_signing_keys(
     )
     .await
     .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    drop(reservation);
     state.sync_bus.notify_all(stream_id);
     Ok(Json(json!({})))
 }
@@ -600,11 +706,9 @@ fn validate_cross_signing_key(key: &Value, user_id: &str, usage: &str) -> Biceri
             .is_none_or(|keys| {
                 keys.len() != 1
                     || !keys.iter().all(|(key_id, public_key)| {
-                        key_id
-                            .strip_prefix("ed25519:")
-                            .is_some_and(|key_id| {
-                                !key_id.is_empty() && public_key.as_str() == Some(key_id)
-                            })
+                        key_id.strip_prefix("ed25519:").is_some_and(|key_id| {
+                            !key_id.is_empty() && public_key.as_str() == Some(key_id)
+                        })
                     })
             })
         || !signatures_valid
@@ -624,18 +728,17 @@ fn validate_cross_signing_key(key: &Value, user_id: &str, usage: &str) -> Biceri
 }
 
 fn cross_signing_signer(key: &Value) -> Option<(&str, &str)> {
-    key.get("keys")?.as_object()?.iter().find_map(|(key_id, public_key)| {
-        let public_key = public_key.as_str()?;
-        (key_id == &format!("ed25519:{public_key}")).then_some((key_id.as_str(), public_key))
-    })
+    key.get("keys")?
+        .as_object()?
+        .iter()
+        .find_map(|(key_id, public_key)| {
+            let public_key = public_key.as_str()?;
+            (key_id == &format!("ed25519:{public_key}")).then_some((key_id.as_str(), public_key))
+        })
 }
 
-fn cross_signing_id_collides(
-    key: &Value,
-    device_ids: &std::collections::HashSet<String>,
-) -> bool {
-    cross_signing_signer(key)
-        .is_some_and(|(_, public_key)| device_ids.contains(public_key))
+fn cross_signing_id_collides(key: &Value, device_ids: &std::collections::HashSet<String>) -> bool {
+    cross_signing_signer(key).is_some_and(|(_, public_key)| device_ids.contains(public_key))
 }
 
 fn is_signed_by_cross_signing_key(
@@ -725,43 +828,6 @@ fn key_id_collision() -> BicerinError {
     }
 }
 
-async fn valid_password_uia(
-    state: &AppState,
-    user_id: &str,
-    auth: Option<&Value>,
-) -> BicerinResult<bool> {
-    let Some(auth) = auth else {
-        return Ok(false);
-    };
-    if auth.get("type").and_then(Value::as_str) != Some("m.login.password") {
-        return Ok(false);
-    }
-    let Some(password) = auth.get("password").and_then(Value::as_str) else {
-        return Ok(false);
-    };
-    let auth_user = auth
-        .get("identifier")
-        .and_then(|id| id.get("user"))
-        .and_then(Value::as_str)
-        .or_else(|| auth.get("user").and_then(Value::as_str));
-    if auth_user.is_some_and(|name| {
-        name != user_id
-            && user_id
-                .strip_prefix('@')
-                .and_then(|id| id.split(':').next())
-                != Some(name)
-    }) {
-        return Ok(false);
-    }
-    let record = bicerin_storage::users::get_user(&state.pool, user_id)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    Ok(record
-        .password_hash
-        .as_deref()
-        .is_some_and(|hash| bicerin_auth::password::verify_password(password, hash)))
-}
-
 pub async fn upload_signatures(
     user: AuthUser,
     State(state): State<AppState>,
@@ -785,7 +851,7 @@ pub async fn upload_signatures(
             for (key_id, public_key) in keys {
                 if key_id.starts_with("ed25519:") {
                     if let Some(public_key) = public_key.as_str() {
-                    permitted_signing_keys.insert(key_id.clone(), public_key.to_string());
+                        permitted_signing_keys.insert(key_id.clone(), public_key.to_string());
                     }
                 }
             }
@@ -796,10 +862,42 @@ pub async fn upload_signatures(
             for (key_id, public_key) in keys {
                 if key_id.starts_with("ed25519:") {
                     if let Some(public_key) = public_key.as_str() {
-                    permitted_signing_keys.insert(key_id.clone(), public_key.to_string());
+                        permitted_signing_keys.insert(key_id.clone(), public_key.to_string());
                     }
                 }
             }
+        }
+    }
+
+    if users.len() > MAX_KEY_QUERY_USERS {
+        return Err(too_large(format!(
+            "at most {MAX_KEY_QUERY_USERS} users may have signatures uploaded at once"
+        )));
+    }
+    // Validate the whole request before writing any signature so a malformed
+    // later entry cannot leave earlier keys partially updated.
+    let mut total_signature_keys = 0usize;
+    for (target_user, keys) in users {
+        bicerin_events::validation::validate_user_id(target_user)?;
+        let Some(keys) = keys.as_object() else {
+            return Err(BicerinError::BadRequest(
+                "signature upload keys must be objects".into(),
+            ));
+        };
+        if keys.len() > MAX_KEY_UPLOAD {
+            return Err(too_large(format!(
+                "at most {MAX_KEY_UPLOAD} keys may be uploaded per user"
+            )));
+        }
+        total_signature_keys = total_signature_keys.saturating_add(keys.len());
+        if total_signature_keys > MAX_SIGNATURE_KEYS_TOTAL {
+            return Err(too_large(format!(
+                "at most {MAX_SIGNATURE_KEYS_TOTAL} keys may have signatures uploaded at once"
+            )));
+        }
+        for (target_key_id, signed_key) in keys {
+            validate_key_identifier("target key ID", target_key_id)?;
+            validate_key_json(signed_key)?;
         }
     }
 
@@ -807,7 +905,7 @@ pub async fn upload_signatures(
     let mut changed_users = std::collections::HashSet::new();
     for (target_user, keys) in users {
         let Some(keys) = keys.as_object() else {
-            continue;
+            unreachable!("validated signature upload keys object")
         };
         for (target_key_id, signed_key) in keys {
             match store_signature(
@@ -840,18 +938,22 @@ pub async fn upload_signatures(
             }
         }
     }
-    for changed_user in changed_users {
-        let stream_id = bicerin_storage::events::get_next_stream_id(&state.pool)
+    if !changed_users.is_empty() {
+        let reservation = bicerin_storage::events::reserve_stream_id(&state.pool)
             .await
             .map_err(|error| BicerinError::Internal(error.to_string()))?;
-        bicerin_storage::cross_signing::record_device_change(
-            &state.pool,
-            &changed_user,
-            stream_id,
-            "changed",
-        )
-        .await
-        .map_err(|error| BicerinError::Internal(error.to_string()))?;
+        let stream_id = reservation.id();
+        for changed_user in changed_users {
+            bicerin_storage::cross_signing::record_device_change(
+                &state.pool,
+                &changed_user,
+                stream_id,
+                "changed",
+            )
+            .await
+            .map_err(|error| BicerinError::Internal(error.to_string()))?;
+        }
+        drop(reservation);
         state.sync_bus.notify_all(stream_id);
     }
     Ok(Json(json!({ "failures": failures })))
@@ -880,22 +982,13 @@ async fn store_signature(
     };
     if signer_signatures.is_empty()
         || signer_signatures.iter().any(|(key_id, signature)| {
-            permitted_signing_keys
-                .get(key_id)
-                .is_none_or(|public_key| {
-                    !verify_matrix_signature(
-                        signed_key,
-                        signer_user,
-                        key_id,
-                        public_key,
-                    )
-                })
-                || !signature.is_string()
+            permitted_signing_keys.get(key_id).is_none_or(|public_key| {
+                !verify_matrix_signature(signed_key, signer_user, key_id, public_key)
+            }) || !signature.is_string()
         })
     {
         return Ok(Err(
-            "Signature is invalid or was not made by a key owned by the authenticated user"
-                .into(),
+            "Signature is invalid or was not made by a key owned by the authenticated user".into(),
         ));
     }
 
@@ -957,18 +1050,25 @@ async fn store_signature(
 }
 
 fn signed_key_matches(stored: &Value, uploaded: &Value) -> bool {
-    fn without_signatures(value: &Value) -> Value {
+    fn comparable(value: &Value) -> Value {
         let mut value = value.clone();
         if let Some(object) = value.as_object_mut() {
             object.remove("signatures");
+            object.remove("unsigned");
         }
         value
     }
-    without_signatures(stored) == without_signatures(uploaded)
+    comparable(stored) == comparable(uploaded)
 }
 
 fn cross_signing_key_id(key: &Value) -> Option<&str> {
-    key.get("keys")?.as_object()?.values().next()?.as_str()
+    // Cross-signing key IDs are the map keys (`ed25519:<public key>`), not
+    // the public key values stored under them.
+    key.get("keys")?
+        .as_object()?
+        .keys()
+        .next()
+        .map(String::as_str)
 }
 
 fn merge_signature(key: &mut Value, signer_user: &str, signer_key_id: &str, signature: &str) {
@@ -1041,15 +1141,19 @@ pub async fn keys_changes(
         .ok_or_else(|| BicerinError::BadRequest("invalid to token".into()))?
         .position();
     let current = bicerin_storage::sync::get_current_stream_position(&state.pool)
-        .await.map_err(|e| BicerinError::Internal(e.to_string()))?;
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
     if to < from || to > current {
-        return Err(BicerinError::BadRequest(
-            "invalid token range".into(),
-        ));
+        return Err(BicerinError::BadRequest("invalid token range".into()));
     }
     let updates = bicerin_sync::device_lists::get_device_list_updates(
-        &state.pool, &user.user_id, from, to, None,
-    ).await?;
+        &state.pool,
+        &user.user_id,
+        from,
+        to,
+        None,
+    )
+    .await?;
     Ok(Json(json!({
         "changed": updates.changed,
         "left": updates.left
@@ -1059,9 +1163,10 @@ pub async fn keys_changes(
 #[cfg(test)]
 mod extended_tests {
     use super::{
-        canonical_signed_payload, cross_signing_id_collides, is_signed_by_cross_signing_key,
-        merge_signature, split_key_id, validate_cross_signing_key, validate_device_key_upload,
-        verify_matrix_signature, visible_cross_signing_key,
+        canonical_signed_payload, cross_signing_id_collides, cross_signing_key_id,
+        is_signed_by_cross_signing_key, merge_signature, signed_key_matches, split_key_id,
+        validate_cross_signing_key, validate_device_key_upload, verify_matrix_signature,
+        visible_cross_signing_key,
     };
     use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
     use ed25519_dalek::{Signer, SigningKey};
@@ -1069,8 +1174,7 @@ mod extended_tests {
 
     fn sign_json(value: &mut serde_json::Value, user_id: &str, key_id: &str, key: &SigningKey) {
         let signature = key.sign(&canonical_signed_payload(value).unwrap());
-        value["signatures"][user_id][key_id] =
-            json!(STANDARD_NO_PAD.encode(signature.to_bytes()));
+        value["signatures"][user_id][key_id] = json!(STANDARD_NO_PAD.encode(signature.to_bytes()));
     }
 
     #[test]
@@ -1084,8 +1188,16 @@ mod extended_tests {
         assert!(validate_device_key_upload(&key, "@alice:example.org", "OTHER").is_err());
 
         let mut missing_self_signature = key.clone();
-        missing_self_signature["signatures"]["@alice:example.org"].as_object_mut().unwrap().clear();
-        assert!(validate_device_key_upload(&missing_self_signature, "@alice:example.org", "DEVICE1").is_err());
+        missing_self_signature["signatures"]["@alice:example.org"]
+            .as_object_mut()
+            .unwrap()
+            .clear();
+        assert!(validate_device_key_upload(
+            &missing_self_signature,
+            "@alice:example.org",
+            "DEVICE1"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1108,8 +1220,15 @@ mod extended_tests {
             "signatures":{}
         });
         let mut self_signing = self_signing;
-        sign_json(&mut self_signing, "@alice:example.org", &master_key_id, &master);
-        assert!(validate_cross_signing_key(&self_signing, "@alice:example.org", "self_signing").is_ok());
+        sign_json(
+            &mut self_signing,
+            "@alice:example.org",
+            &master_key_id,
+            &master,
+        );
+        assert!(
+            validate_cross_signing_key(&self_signing, "@alice:example.org", "self_signing").is_ok()
+        );
         assert!(is_signed_by_cross_signing_key(
             &self_signing,
             "@alice:example.org",
@@ -1141,9 +1260,19 @@ mod extended_tests {
         let mut key = json!({"user_id":"@alice:example.org","device_id":"DEVICE","keys":{"ed25519:DEVICE":public},"signatures":{}});
         sign_json(&mut key, "@alice:example.org", key_id, &signer);
         key["unsigned"] = json!({"device_display_name":"Laptop"});
-        assert!(verify_matrix_signature(&key, "@alice:example.org", key_id, &public));
+        assert!(verify_matrix_signature(
+            &key,
+            "@alice:example.org",
+            key_id,
+            &public
+        ));
         key["device_id"] = json!("OTHER");
-        assert!(!verify_matrix_signature(&key, "@alice:example.org", key_id, &public));
+        assert!(!verify_matrix_signature(
+            &key,
+            "@alice:example.org",
+            key_id,
+            &public
+        ));
     }
 
     #[test]
@@ -1175,9 +1304,17 @@ mod extended_tests {
             &owner_device_key_ids,
             Some("ed25519:BOB_MASTER"),
         );
-        assert_eq!(visible["signatures"]["@alice:example.org"]["ed25519:alice-user-signing"], "alice signature");
-        assert_eq!(visible["signatures"]["@bob:example.org"]["ed25519:DEVICE"], "device signature");
-        assert!(visible["signatures"]["@bob:example.org"].get("ed25519:bob-user-signing").is_none());
+        assert_eq!(
+            visible["signatures"]["@alice:example.org"]["ed25519:alice-user-signing"],
+            "alice signature"
+        );
+        assert_eq!(
+            visible["signatures"]["@bob:example.org"]["ed25519:DEVICE"],
+            "device signature"
+        );
+        assert!(visible["signatures"]["@bob:example.org"]
+            .get("ed25519:bob-user-signing")
+            .is_none());
         assert!(visible["signatures"].get("@carol:example.org").is_none());
     }
 
@@ -1193,6 +1330,20 @@ mod extended_tests {
             key["signatures"]["@bob:example.org"]["ed25519:MASTER"],
             "second"
         );
+    }
+
+    #[test]
+    fn cross_signing_key_id_uses_map_key_and_comparison_ignores_unsigned() {
+        let key = json!({"keys":{"ed25519:PUBLIC":"PUBLIC"}});
+        assert_eq!(cross_signing_key_id(&key), Some("ed25519:PUBLIC"));
+        let stored = json!({"user_id":"@alice:example.org","keys":{"ed25519:PUBLIC":"PUBLIC"}});
+        let uploaded = json!({
+            "user_id":"@alice:example.org",
+            "keys":{"ed25519:PUBLIC":"PUBLIC"},
+            "signatures":{"@bob:example.org":{"ed25519:BOB":"sig"}},
+            "unsigned":{"device_display_name":"Laptop"}
+        });
+        assert!(signed_key_matches(&stored, &uploaded));
     }
 
     #[test]

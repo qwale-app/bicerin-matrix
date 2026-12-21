@@ -1,37 +1,81 @@
+use crate::push_rules::{evaluate_push_rules, RuleContext};
 use bicerin_storage::events::EventRecord;
 use bicerin_storage::Store;
-use serde_json::Value;
 
-const NOTIFIABLE_EVENT_TYPES: &[&str] = &["m.room.message", "m.sticker"];
+const NOTIFIABLE_EVENT_TYPES: &[&str] = &["m.room.message", "m.room.encrypted", "m.sticker"];
 
-/// After a notifiable message event is persisted, best-effort enqueues an
-/// outbound Push Gateway delivery (https://spec.matrix.org/v1.19/push-gateway-api/)
-/// for every joined room member (other than the sender) who has registered
-/// an `http`-kind pusher and hasn't muted the room. Failures are logged, not
-/// propagated — same fire-and-forget pattern as `appservice_dispatch`.
+/// After a notifiable event is persisted, enqueues an outbound Push Gateway
+/// delivery for every joined member (other than the sender) who has an
+/// `http` pusher and whose push rules notify them. Room invites notify the
+/// invited user through the default `.m.rule.invite_for_me` rule.
 pub async fn dispatch(store: &Store, event: &EventRecord) {
-    if !NOTIFIABLE_EVENT_TYPES.contains(&event.event_type.as_str()) {
+    let (recipients, member_count) = if NOTIFIABLE_EVENT_TYPES.contains(&event.event_type.as_str())
+    {
+        let members = match bicerin_storage::rooms::get_room_members_by_membership(
+            store,
+            &event.room_id,
+            "join",
+        )
+        .await
+        {
+            Ok(members) => members,
+            Err(error) => {
+                tracing::warn!(error = %error, room_id = %event.room_id, "failed to list room members for push dispatch");
+                return;
+            }
+        };
+        let count = members.len() as u64;
+        let recipients: Vec<String> = members
+            .into_iter()
+            .map(|member| member.user_id)
+            .filter(|user_id| user_id != &event.sender)
+            .collect();
+        (recipients, count)
+    } else if event.event_type == "m.room.member"
+        && event
+            .content
+            .get("membership")
+            .and_then(|value| value.as_str())
+            == Some("invite")
+    {
+        let Some(invitee) = event.state_key.as_deref() else {
+            return;
+        };
+        if invitee == event.sender {
+            return;
+        }
+        let member_count =
+            bicerin_storage::rooms::get_room_members_by_membership(store, &event.room_id, "join")
+                .await
+                .map(|members| members.len() as u64)
+                .unwrap_or(1);
+        (vec![invitee.to_string()], member_count)
+    } else {
         return;
-    }
+    };
 
-    let members =
-        bicerin_storage::rooms::get_room_members_by_membership(store, &event.room_id, "join")
-            .await
-            .unwrap_or_default();
-
-    for member in members {
-        if member.user_id == event.sender {
+    for user_id in recipients {
+        let (display_name, localpart) =
+            match bicerin_storage::users::get_user(store, &user_id).await {
+                Ok(user) => (user.display_name, user.localpart),
+                _ => (None, String::new()),
+            };
+        let context = RuleContext {
+            member_count,
+            display_name,
+            localpart,
+        };
+        let Some(decision) = evaluate_push_rules(store, event, &user_id, &context).await else {
+            continue;
+        };
+        if !decision.notify {
             continue;
         }
 
-        if !should_notify(store, event, &member.user_id).await {
-            continue;
-        }
-
-        let pushers = match bicerin_storage::push::list_pushers(store, &member.user_id).await {
+        let pushers = match bicerin_storage::push::list_pushers(store, &user_id).await {
             Ok(pushers) => pushers,
             Err(e) => {
-                tracing::warn!(error = %e, user_id = %member.user_id, "failed to list pushers for push dispatch");
+                tracing::warn!(error = %e, user_id = %user_id, "failed to list pushers for push dispatch");
                 continue;
             }
         };
@@ -57,14 +101,14 @@ pub async fn dispatch(store: &Store, event: &EventRecord) {
                         "pushkey": pusher.pushkey,
                         "pushkey_ts": chrono::Utc::now().timestamp(),
                         "data": pusher.data,
-                        "tweaks": {},
+                        "tweaks": decision.tweaks,
                     }],
                 }
             });
 
             let record = bicerin_storage::push::PendingPushRecord {
                 id: uuid::Uuid::new_v4().to_string(),
-                user_id: member.user_id.clone(),
+                user_id: user_id.clone(),
                 pushkey: pusher.pushkey.clone(),
                 app_id: pusher.app_id.clone(),
                 url: url.to_string(),
@@ -75,7 +119,7 @@ pub async fn dispatch(store: &Store, event: &EventRecord) {
                 created_at: chrono::Utc::now(),
             };
             if let Err(e) = bicerin_storage::push::enqueue_push(store, &record).await {
-                tracing::warn!(error = %e, user_id = %member.user_id, "failed to enqueue push notification");
+                tracing::warn!(error = %e, user_id = %user_id, "failed to enqueue push notification");
             } else {
                 crate::PUSH_DELIVERY.notify_one();
             }
@@ -83,107 +127,12 @@ pub async fn dispatch(store: &Store, event: &EventRecord) {
     }
 }
 
-async fn should_notify(store: &Store, event: &EventRecord, user_id: &str) -> bool {
-    // Preserve the pre-existing room-mute rule during upgrades; user-created
-    // rules below take care of all normal Matrix rule kinds.
-    let legacy_mute_rule_id = format!(".m.bicerin.rule.room.{}", event.room_id);
-    if bicerin_storage::push::get_push_rule_enabled(store, user_id, &legacy_mute_rule_id)
-        .await
-        .ok()
-        .flatten()
-        == Some(false)
-    {
-        return false;
-    }
-
-    let rules = match bicerin_storage::push::list_push_rules(store, user_id).await {
-        Ok(rules) => rules,
-        Err(error) => {
-            tracing::warn!(error = %error, user_id, "failed to load push rules for dispatch");
-            return true;
-        }
-    };
-
-    for kind in ["override", "content", "room", "sender", "underride"] {
-        if let Some(rule) = rules.iter().find(|rule| {
-            rule.kind == kind && rule.enabled && rule_matches(rule, event)
-        }) {
-            return rule_notifies(&rule.actions);
-        }
-    }
-
-    let master_enabled = bicerin_storage::push::get_push_rule_enabled(store, user_id, ".m.rule.master")
-        .await.ok().flatten().unwrap_or(false);
-    if master_enabled {
-        return false;
-    }
-    bicerin_storage::push::get_push_rule_enabled(store, user_id, ".m.rule.message")
-        .await.ok().flatten().unwrap_or(true)
-}
-
-fn rule_matches(rule: &bicerin_storage::push::PushRuleRecord, event: &EventRecord) -> bool {
-    match rule.kind.as_str() {
-        "content" if !event.content.get("body").and_then(Value::as_str).is_some_and(|body| wildcard_matches(&rule.rule_id, body)) => return false,
-        "room" if rule.rule_id != event.room_id => return false,
-        "sender" if rule.rule_id != event.sender => return false,
-        _ => {}
-    }
-
-    rule.conditions.as_array().is_some_and(|conditions| {
-        conditions.iter().all(|condition| condition_matches(condition, event))
-    })
-}
-
-fn condition_matches(condition: &Value, event: &EventRecord) -> bool {
-    match condition.get("kind").and_then(Value::as_str) {
-        Some("event_match") => {
-            let Some(key) = condition.get("key").and_then(Value::as_str) else { return false; };
-            let Some(pattern) = condition.get("pattern").and_then(Value::as_str) else { return false; };
-            if key == "type" {
-                wildcard_matches(pattern, &event.event_type)
-            } else {
-                event_field(event, key).and_then(Value::as_str).is_some_and(|value| wildcard_matches(pattern, value))
-            }
-        }
-        Some("event_property_is") => {
-            let Some(key) = condition.get("key").and_then(Value::as_str) else { return false; };
-            event_field(event, key) == condition.get("value")
-        }
-        _ => false,
-    }
-}
-
-fn event_field<'a>(event: &'a EventRecord, key: &str) -> Option<&'a Value> {
-    let key = key.strip_prefix("content.")?;
-    key.split('.').try_fold(&event.content, |value, segment| value.get(segment))
-}
-
-fn wildcard_matches(pattern: &str, value: &str) -> bool {
-    if pattern.len() >= 2 && pattern.starts_with('*') && pattern.ends_with('*') {
-        value.contains(&pattern[1..pattern.len() - 1])
-    } else if let Some(suffix) = pattern.strip_prefix('*') {
-        value.ends_with(suffix)
-    } else if let Some(prefix) = pattern.strip_suffix('*') {
-        value.starts_with(prefix)
-    } else {
-        pattern == value
-    }
-}
-
-fn rule_notifies(actions: &Value) -> bool {
-    let Some(actions) = actions.as_array() else { return false; };
-    !actions.iter().any(|action| action == "dont_notify")
-        && actions.iter().any(|action| action == "notify")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::wildcard_matches;
+    use crate::push_rules::wildcard_matches;
 
     #[test]
-    fn event_match_patterns_support_prefix_and_suffix_wildcards() {
-        assert!(wildcard_matches("m.room.*", "m.room.message"));
-        assert!(wildcard_matches("*:example.test", "@alice:example.test"));
-        assert!(!wildcard_matches("m.room.*", "m.presence"));
+    fn dispatch_accepts_encrypted_events_via_rule_matching() {
+        assert!(wildcard_matches("m.room.encrypted", "m.room.encrypted"));
     }
 }

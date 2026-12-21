@@ -5,7 +5,26 @@ use serde_json::Value;
 pub async fn load_power_levels(store: &Store, room_id: &str) -> BicerinResult<Value> {
     match bicerin_storage::rooms::get_room_state(store, room_id, "m.room.power_levels", "").await {
         Ok(state) => Ok(state.content),
-        Err(StorageError::NotFound) => Ok(serde_json::json!({})),
+        Err(StorageError::NotFound) => {
+            // Spec default when no power_levels event exists: the room creator
+            // has level 100, everyone else 0, state_default 50, events_default 0.
+            match bicerin_storage::rooms::get_room(store, room_id).await {
+                Ok(room) => Ok(serde_json::json!({
+                    "ban": 50,
+                    "events": {},
+                    "events_default": 0,
+                    "invite": 0,
+                    "kick": 50,
+                    "notifications": {"room": 50},
+                    "redact": 50,
+                    "state_default": 50,
+                    "users": {room.creator: 100},
+                    "users_default": 0
+                })),
+                Err(StorageError::NotFound) => Ok(serde_json::json!({})),
+                Err(error) => Err(BicerinError::Internal(error.to_string())),
+            }
+        }
         Err(error) => Err(BicerinError::Internal(error.to_string())),
     }
 }
@@ -118,9 +137,7 @@ pub fn can_change_power_levels(power_levels: &Value, sender: &str, updated: &Val
         let Some(new_level) = integer_field(updated, field, default) else {
             return false;
         };
-        if old_level != new_level
-            && (new_level > sender_level || old_level > sender_level)
-        {
+        if old_level != new_level && (new_level > sender_level || old_level > sender_level) {
             return false;
         }
     }
@@ -188,9 +205,9 @@ fn valid_power_level_content(content: &Value) -> bool {
     .all(|field| content.get(*field).is_none_or(&is_safe_integer))
         && ["events", "notifications", "users"].iter().all(|field| {
             content.get(*field).is_none_or(|value| {
-                value.as_object().is_some_and(|entries| {
-                    entries.values().all(&is_safe_integer)
-                })
+                value
+                    .as_object()
+                    .is_some_and(|entries| entries.values().all(&is_safe_integer))
             })
         })
 }
@@ -241,9 +258,7 @@ fn can_change_map_levels(
             } else {
                 old_level > sender_level
             };
-            if new_level > sender_level
-                || (key != sender && threshold_blocks_change)
-            {
+            if new_level > sender_level || (key != sender && threshold_blocks_change) {
                 return false;
             }
         }
@@ -253,7 +268,9 @@ fn can_change_map_levels(
 
 #[cfg(test)]
 mod tests {
-    use super::{can_change_map_levels, can_change_power_levels, check_send_event, check_state_event};
+    use super::{
+        can_change_map_levels, can_change_power_levels, check_send_event, check_state_event,
+    };
     use serde_json::json;
 
     #[test]
@@ -358,8 +375,24 @@ mod tests {
         let current = serde_json::from_value(json!({"room":50})).unwrap();
         let same = serde_json::from_value(json!({"room":50})).unwrap();
         let lowered = serde_json::from_value(json!({"room":30})).unwrap();
-        assert!(can_change_map_levels(&current, &same, 50, 50, "@member:example.org", 40, false));
-        assert!(!can_change_map_levels(&current, &lowered, 50, 50, "@member:example.org", 40, false));
+        assert!(can_change_map_levels(
+            &current,
+            &same,
+            50,
+            50,
+            "@member:example.org",
+            40,
+            false
+        ));
+        assert!(!can_change_map_levels(
+            &current,
+            &lowered,
+            50,
+            50,
+            "@member:example.org",
+            40,
+            false
+        ));
     }
 
     #[test]

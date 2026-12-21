@@ -351,6 +351,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -370,6 +372,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -391,6 +394,7 @@ dependencies = [
  "bytes",
  "chrono",
  "ed25519-dalek",
+ "futures",
  "hex",
  "hmac 0.12.1",
  "http",
@@ -404,6 +408,7 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
@@ -420,6 +425,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -476,13 +482,16 @@ dependencies = [
  "chrono",
  "clap",
  "metrics-exporter-prometheus",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

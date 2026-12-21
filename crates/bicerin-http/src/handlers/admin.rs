@@ -1,6 +1,6 @@
 use crate::{extract::AdminAuth, state::AppState};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -18,7 +18,7 @@ pub const VERSION: &str = match option_env!("BICERIN_VERSION") {
 /// Unauthenticated liveness/version check (`/_bicerin/health`): 200 with the version when the datastore answers,
 /// 503 when it doesn't.
 pub async fn health(State(state): State<AppState>) -> Response {
-    match bicerin_storage::events::get_current_stream_position(&state.pool).await {
+    match state.pool.ping().await {
         Ok(_) => Json(json!({ "status": "ok", "version": VERSION })).into_response(),
         Err(error) => {
             tracing::warn!(error = %error, "health check: datastore unavailable");
@@ -31,7 +31,10 @@ pub async fn health(State(state): State<AppState>) -> Response {
     }
 }
 
-pub async fn get_stats(_admin: AdminAuth, State(state): State<AppState>) -> BicerinResult<Json<Value>> {
+pub async fn get_stats(
+    _admin: AdminAuth,
+    State(state): State<AppState>,
+) -> BicerinResult<Json<Value>> {
     let users = bicerin_storage::users::count_users(&state.pool)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
@@ -41,10 +44,33 @@ pub async fn get_stats(_admin: AdminAuth, State(state): State<AppState>) -> Bice
     Ok(Json(json!({ "users": users, "rooms": rooms })))
 }
 
-pub async fn list_users(_admin: AdminAuth, State(state): State<AppState>) -> BicerinResult<Json<Value>> {
-    let users = bicerin_storage::users::list_users(&state.pool, 500)
+#[derive(Debug, Deserialize, Default)]
+pub struct ListUsersQuery {
+    pub limit: Option<u32>,
+    pub from: Option<String>,
+}
+
+pub async fn list_users(
+    _admin: AdminAuth,
+    State(state): State<AppState>,
+    Query(query): Query<ListUsersQuery>,
+) -> BicerinResult<Json<Value>> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
+    let offset = match query.from.as_deref() {
+        Some(token) => token
+            .parse::<i64>()
+            .ok()
+            .filter(|offset| *offset >= 0)
+            .ok_or_else(|| BicerinError::BadRequest("invalid from token".into()))?,
+        None => 0,
+    };
+    let mut users = bicerin_storage::users::list_users_page(&state.pool, limit + 1, offset)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let has_more = users.len() as i64 > limit;
+    if has_more {
+        users.truncate(limit as usize);
+    }
     let chunk: Vec<Value> = users
         .into_iter()
         .map(|user| {
@@ -56,7 +82,8 @@ pub async fn list_users(_admin: AdminAuth, State(state): State<AppState>) -> Bic
             })
         })
         .collect();
-    Ok(Json(json!({ "users": chunk })))
+    let next_token = has_more.then(|| (offset + limit).to_string());
+    Ok(Json(json!({ "users": chunk, "next_token": next_token })))
 }
 
 pub async fn deactivate_user(
@@ -64,34 +91,45 @@ pub async fn deactivate_user(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
 ) -> BicerinResult<Json<Value>> {
-    bicerin_storage::users::set_user_deactivated(&state.pool, &user_id, true)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user_id)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    state.auth.invalidate_user_tokens(&user_id);
+    match bicerin_storage::users::get_user(&state.pool, &user_id).await {
+        Ok(_) => {}
+        Err(bicerin_storage::db::StorageError::NotFound) => return Err(BicerinError::NotFound),
+        Err(error) => return Err(BicerinError::Internal(error.to_string())),
+    }
+    super::auth::deactivate_user_and_cleanup(&state, &user_id).await?;
     Ok(Json(json!({})))
 }
 
 const NONCE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const MAX_NONCES: usize = 10_000;
 
-/// Deletes a room completely (state, members, messages). Meant for operators and integrations that know a room is
-/// gone for good, e.g. a bridge portal whose chat no longer exists. Idempotent: an unknown room is not an error.
+/// Deletes a room completely (state, members, messages). Idempotent: an unknown room is not an error.
 pub async fn delete_room(
     _admin: AdminAuth,
     State(state): State<AppState>,
     Path(room_id): Path<String>,
 ) -> BicerinResult<Json<Value>> {
+    let members = bicerin_storage::rooms::get_room_members(&state.pool, &room_id)
+        .await
+        .unwrap_or_default();
+    let member_users: Vec<String> = members.into_iter().map(|member| member.user_id).collect();
+    let reservation = bicerin_storage::events::reserve_stream_id(&state.pool)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let stream_id = reservation.id();
     let removed = bicerin_storage::prune::delete_rooms(&state.pool, std::slice::from_ref(&room_id))
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    drop(reservation);
+    if removed > 0 {
+        for user_id in member_users {
+            state.sync_bus.notify_user(user_id, stream_id);
+        }
+    }
     Ok(Json(json!({ "deleted": removed })))
 }
 
-/// Issues a single-use nonce for shared-secret registration, mirroring
-/// Synapse's admin registration flow. Requires `matrix.registration_shared_secret`
-/// to be configured; otherwise the whole mechanism is disabled.
+/// Issues a single-use nonce for shared-secret registration.
 pub async fn registration_nonce(State(state): State<AppState>) -> BicerinResult<Json<Value>> {
     if state.registration_shared_secret.is_none() {
         return Err(BicerinError::NotFound);
@@ -103,6 +141,9 @@ pub async fn registration_nonce(State(state): State<AppState>) -> BicerinResult<
         .lock()
         .expect("registration nonce lock poisoned");
     nonces.retain(|_, issued_at| now.duration_since(*issued_at) < NONCE_TTL);
+    if nonces.len() >= MAX_NONCES {
+        return Err(BicerinError::RateLimited);
+    }
     nonces.insert(nonce.clone(), now);
     Ok(Json(json!({ "nonce": nonce })))
 }
@@ -118,11 +159,8 @@ pub struct SharedSecretRegisterBody {
 }
 
 /// Shared-secret registration (`/_bicerin/admin/register`): a Synapse-style
-/// out-of-band registration mechanism for provisioning accounts (e.g. from a
-/// deployment script) using `matrix.registration_shared_secret` instead of
-/// UIA. The `mac` is `HMAC-SHA256(shared_secret, nonce\0username\0password\0
-/// (admin|notadmin))`, hex-encoded. Not gated by `matrix.registration_enabled`
-/// since it's an operator mechanism, not public signup.
+/// out-of-band registration mechanism for provisioning accounts using
+/// `matrix.registration_shared_secret` instead of UIA.
 pub async fn shared_secret_register(
     State(state): State<AppState>,
     Json(body): Json<SharedSecretRegisterBody>,
@@ -133,18 +171,16 @@ pub async fn shared_secret_register(
     let Some(secret) = state.registration_shared_secret.as_deref() else {
         return Err(BicerinError::NotFound);
     };
-
-    {
-        let mut nonces = state
-            .registration_nonces
-            .lock()
-            .expect("registration nonce lock poisoned");
-        if nonces.remove(&body.nonce).is_none() {
-            return Err(BicerinError::BadRequest("unknown or expired nonce".to_string()));
-        }
+    if body.admin {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_FORBIDDEN".into(),
+            error: "Admin accounts are not supported by this server".into(),
+        });
     }
+    crate::util::validate_localpart(&body.username)?;
+    bicerin_auth::password::validate_password(&body.password)?;
 
-    let admin_flag = if body.admin { "admin" } else { "notadmin" };
+    let admin_flag = "notadmin";
     let message = format!(
         "{}\0{}\0{}\0{}",
         body.nonce, body.username, body.password, admin_flag
@@ -162,18 +198,38 @@ pub async fn shared_secret_register(
         return Err(BicerinError::Forbidden);
     }
 
-    crate::util::validate_localpart(&body.username)?;
-    let user_id = format!("@{}:{}", body.username, state.server_name);
-    if bicerin_storage::users::get_user(&state.pool, &user_id)
-        .await
-        .is_ok()
     {
-        return Err(BicerinError::MatrixError {
-            errcode: "M_USER_IN_USE".to_string(),
-            error: "Desired user ID is already taken.".to_string(),
-        });
+        let now = std::time::Instant::now();
+        let mut nonces = state
+            .registration_nonces
+            .lock()
+            .expect("registration nonce lock poisoned");
+        nonces.retain(|_, issued_at| now.duration_since(*issued_at) < NONCE_TTL);
+        match nonces.get(&body.nonce) {
+            Some(issued_at) if now.duration_since(*issued_at) < NONCE_TTL => {
+                nonces.remove(&body.nonce);
+            }
+            _ => {
+                return Err(BicerinError::BadRequest(
+                    "unknown or expired nonce".to_string(),
+                ))
+            }
+        }
     }
-    let password_hash = bicerin_auth::password::hash_password(&body.password)
+
+    let user_id = format!("@{}:{}", body.username, state.server_name);
+    match bicerin_storage::users::get_user(&state.pool, &user_id).await {
+        Ok(_) => {
+            return Err(BicerinError::MatrixError {
+                errcode: "M_USER_IN_USE".to_string(),
+                error: "Desired user ID is already taken.".to_string(),
+            });
+        }
+        Err(bicerin_storage::db::StorageError::NotFound) => {}
+        Err(error) => return Err(BicerinError::Internal(error.to_string())),
+    }
+    let password_hash = bicerin_auth::password::hash_password_async(body.password)
+        .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
     bicerin_storage::users::create_user(
         &state.pool,
@@ -192,4 +248,16 @@ pub async fn shared_secret_register(
     .map_err(crate::util::user_creation_error)?;
 
     Ok(Json(json!({ "user_id": user_id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ListUsersQuery;
+
+    #[test]
+    fn list_users_query_defaults_are_stable() {
+        let query = ListUsersQuery::default();
+        assert_eq!(query.limit, None);
+        assert_eq!(query.from, None);
+    }
 }

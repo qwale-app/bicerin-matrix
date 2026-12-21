@@ -8,6 +8,9 @@ pub struct AuthUser {
     pub user_id: String,
     pub device_id: String,
     pub access_token: String,
+    /// True only when the request authenticated with an appservice `as_token`
+    /// (or the appservice is acting through identity assertion).
+    pub is_appservice: bool,
 }
 
 #[axum::async_trait]
@@ -27,14 +30,15 @@ impl FromRequestParts<AppState> for AuthUser {
         // AuthService::authenticate for identity assertion.
         let requested_user_id = extract_query_param(parts, "user_id");
 
-        let (user_id, device_id) = state
+        let identity = state
             .auth
             .authenticate(&token, requested_user_id.as_deref())
             .await?;
         Ok(AuthUser {
-            user_id,
-            device_id,
+            user_id: identity.user_id,
+            device_id: identity.device_id,
             access_token: token,
+            is_appservice: identity.is_appservice,
         })
     }
 }
@@ -43,12 +47,16 @@ fn extract_token(parts: &Parts) -> Option<String> {
     if let Some(header) = parts.headers.get(axum::http::header::AUTHORIZATION) {
         if let Ok(value) = header.to_str() {
             if let Some(token) = value.strip_prefix("Bearer ") {
-                return Some(token.to_string());
+                let token = token.trim();
+                return (!token.is_empty()).then(|| token.to_string());
             }
         }
     }
 
-    extract_query_param(parts, "access_token")
+    extract_query_param(parts, "access_token").and_then(|token| {
+        let token = token.trim().to_string();
+        (!token.is_empty()).then_some(token)
+    })
 }
 
 fn extract_query_param(parts: &Parts, name: &str) -> Option<String> {

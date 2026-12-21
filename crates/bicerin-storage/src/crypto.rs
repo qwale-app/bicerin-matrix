@@ -95,6 +95,29 @@ pub async fn delete_device_crypto_material(
     }
 }
 
+/// Removes all encryption and cross-signing material for one user.
+pub async fn delete_all_user_crypto(store: &Store, user_id: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            let mut tx = pool.begin().await?;
+            for table in [
+                "device_keys",
+                "one_time_keys",
+                "fallback_keys",
+                "cross_signing_keys",
+            ] {
+                sqlx::query(&format!("DELETE FROM {table} WHERE user_id=$1"))
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => mongo::delete_all_user_crypto(&backend.database, user_id).await,
+    }
+}
+
 pub async fn insert_one_time_keys(
     store: &Store,
     records: &[OneTimeKeyRecord],
@@ -219,6 +242,7 @@ mod pg {
         pool: &sqlx::PgPool,
         records: &[OneTimeKeyRecord],
     ) -> StorageResult<()> {
+        let mut tx = pool.begin().await?;
         for record in records {
             sqlx::query(
                 "INSERT INTO one_time_keys (user_id, device_id, key_id, key_json, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING"
@@ -228,9 +252,10 @@ mod pg {
             .bind(&record.key_id)
             .bind(&record.key_json)
             .bind(record.created_at)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -240,15 +265,22 @@ mod pg {
         device_id: &str,
         algorithm: &str,
     ) -> StorageResult<Option<OneTimeKeyRecord>> {
-        let pattern = format!("{}:%", algorithm);
+        let mut tx = pool.begin().await?;
         let row = sqlx::query_as::<_, OneTimeKeyRecord>(
-            "DELETE FROM one_time_keys WHERE ctid = (SELECT ctid FROM one_time_keys WHERE user_id = $1 AND device_id = $2 AND key_id LIKE $3 LIMIT 1) RETURNING user_id, device_id, key_id, key_json, created_at"
+            "DELETE FROM one_time_keys WHERE (user_id, device_id, key_id) = (\
+                 SELECT user_id, device_id, key_id FROM one_time_keys \
+                 WHERE user_id = $1 AND device_id = $2 \
+                   AND left(key_id, char_length($3) + 1) = $3 || ':' \
+                 ORDER BY created_at, key_id \
+                 FOR UPDATE SKIP LOCKED LIMIT 1\
+             ) RETURNING user_id, device_id, key_id, key_json, created_at",
         )
         .bind(user_id)
         .bind(device_id)
-        .bind(&pattern)
-        .fetch_optional(pool)
+        .bind(algorithm)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row)
     }
 
@@ -388,6 +420,22 @@ mod mongo {
             .await?;
         fallback_keys(db)
             .delete_many(doc! {"user_id": user_id, "device_id": device_id})
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_all_user_crypto(db: &Database, user_id: &str) -> StorageResult<()> {
+        device_keys(db)
+            .delete_many(doc! { "user_id": user_id })
+            .await?;
+        one_time_keys(db)
+            .delete_many(doc! { "user_id": user_id })
+            .await?;
+        fallback_keys(db)
+            .delete_many(doc! { "user_id": user_id })
+            .await?;
+        db.collection::<Document>("cross_signing_keys")
+            .delete_many(doc! { "user_id": user_id })
             .await?;
         Ok(())
     }

@@ -27,6 +27,8 @@ subtle = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
+futures = { workspace = true }
+tokio-util = { workspace = true }
 
 bicerin-types = { path = "../bicerin-types" }
 bicerin-error = { path = "../bicerin-error" }

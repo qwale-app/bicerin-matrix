@@ -17,13 +17,8 @@ target/
 #.idea/
 
 # Personal notes, not meant for public viewing
-TESTING.md
-DOCS.md
-BICERIN_MATRIX_API.md
-NOT_TESTED.txt
 MAUTRIX_TESTING.txt
 designplan.txt
-todo.txt
 
 # Local MongoDB test credentials and runtime data
 .env.local

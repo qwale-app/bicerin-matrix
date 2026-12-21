@@ -50,6 +50,20 @@ impl Store {
     /// Prepares the datastore for use: runs SQL migrations for Postgres, or
     /// ensures the expected indexes/counters exist for MongoDB. Safe to call
     /// on every startup (idempotent).
+    /// Lightweight connectivity check used by the health endpoint.
+    pub async fn ping(&self) -> StorageResult<()> {
+        match self {
+            Store::Postgres(pool) => {
+                sqlx::query("SELECT 1").execute(pool).await?;
+                Ok(())
+            }
+            Store::Mongo(backend) => {
+                backend.database.run_command(doc! { "ping": 1 }).await?;
+                Ok(())
+            }
+        }
+    }
+
     pub async fn init_schema(&self) -> StorageResult<()> {
         match self {
             Store::Postgres(pool) => {

@@ -1,5 +1,5 @@
 use axum::{
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -32,21 +32,62 @@ pub enum BicerinError {
     UiaRequired(serde_json::Value),
 }
 
+/// Maps a Matrix errcode to its HTTP status. Unknown codes are server errors,
+/// as recommended by the Matrix Client-Server API.
+pub fn status_for_matrix_errcode(errcode: &str) -> StatusCode {
+    match errcode {
+        "M_MISSING_TOKEN" | "M_UNKNOWN_TOKEN" | "M_UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
+        "M_FORBIDDEN" | "M_EXCLUSIVE" | "M_USER_DEACTIVATED" | "M_WRONG_ROOM_KEYS_VERSION" => {
+            StatusCode::FORBIDDEN
+        }
+        "M_UNSUPPORTED" | "M_UNKNOWN" => StatusCode::BAD_REQUEST,
+        "M_NOT_FOUND" | "M_UNRECOGNIZED" | "M_NOT_YET_UPLOADED" => StatusCode::NOT_FOUND,
+        "M_LIMIT_EXCEEDED" => StatusCode::TOO_MANY_REQUESTS,
+        "M_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
+        "M_BAD_JSON"
+        | "M_NOT_JSON"
+        | "M_BAD_ALIAS"
+        | "M_INVALID_PARAM"
+        | "M_MISSING_PARAM"
+        | "M_INVALID_ROOM_STATE"
+        | "M_UNSUPPORTED_ROOM_VERSION"
+        | "M_INCOMPATIBLE_ROOM_VERSION"
+        | "M_INVALID_SIGNATURE"
+        | "M_WEAK_PASSWORD"
+        | "M_USER_IN_USE"
+        | "M_INVALID_USERNAME"
+        | "M_ROOM_IN_USE"
+        | "M_GUEST_ACCESS_FORBIDDEN"
+        | "M_CAPTCHA_NEEDED"
+        | "M_CAPTCHA_INVALID"
+        | "M_TERMS_NOT_SIGNED" => StatusCode::BAD_REQUEST,
+        "M_REQUEST_ENTITY_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn matrix_json(status: StatusCode, errcode: &str, error: &str) -> Response {
+    (status, Json(json!({ "errcode": errcode, "error": error }))).into_response()
+}
+
 impl IntoResponse for BicerinError {
     fn into_response(self) -> Response {
-        if let BicerinError::UiaRequired(body) = self {
-            return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
-        }
-        if let BicerinError::WrongRoomKeysVersion { current_version } = self {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "errcode": "M_WRONG_ROOM_KEYS_VERSION",
-                    "error": "Wrong backup version.",
-                    "current_version": current_version,
-                })),
-            )
-                .into_response();
+        match self {
+            BicerinError::UiaRequired(body) => {
+                return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+            }
+            BicerinError::WrongRoomKeysVersion { current_version } => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "errcode": "M_WRONG_ROOM_KEYS_VERSION",
+                        "error": "Wrong backup version.",
+                        "current_version": current_version,
+                    })),
+                )
+                    .into_response();
+            }
+            _ => {}
         }
 
         let (status, errcode, error_message) = match self {
@@ -68,47 +109,46 @@ impl IntoResponse for BicerinError {
             BicerinError::BadRequest(msg) => {
                 (StatusCode::BAD_REQUEST, "M_BAD_JSON".to_string(), msg)
             }
-            BicerinError::RateLimited => (
-                StatusCode::TOO_MANY_REQUESTS,
-                "M_LIMIT_EXCEEDED".to_string(),
-                "Too many requests".to_string(),
-            ),
-            BicerinError::Internal(msg) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "M_UNKNOWN".to_string(),
-                msg,
-            ),
-            BicerinError::DatabaseError(msg) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "M_UNKNOWN".to_string(),
-                format!("Database error: {}", msg),
-            ),
-            BicerinError::MatrixError { errcode, error } => (
-                match errcode.as_str() {
-                    "M_NOT_FOUND" => StatusCode::NOT_FOUND,
-                    "M_UNKNOWN_TOKEN" => StatusCode::UNAUTHORIZED,
-                    "M_FORBIDDEN" => StatusCode::FORBIDDEN,
-                    "M_LIMIT_EXCEEDED" => StatusCode::TOO_MANY_REQUESTS,
-                    "M_BAD_JSON" => StatusCode::BAD_REQUEST,
-                    "M_USER_IN_USE" | "M_INVALID_USERNAME" => StatusCode::BAD_REQUEST,
-                    "M_USER_DEACTIVATED" => StatusCode::FORBIDDEN,
-                    "M_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
-                    "M_WRONG_ROOM_KEYS_VERSION" => StatusCode::BAD_REQUEST,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR, // fallback
-                },
-                errcode,
-                error,
-            ),
-            BicerinError::UiaRequired(_) => unreachable!("handled above"),
-            BicerinError::WrongRoomKeysVersion { .. } => unreachable!("handled above"),
+            BicerinError::RateLimited => {
+                let mut response = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "errcode": "M_LIMIT_EXCEEDED",
+                        "error": "Too many requests",
+                        "retry_after_ms": 60_000,
+                    })),
+                )
+                    .into_response();
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+                return response;
+            }
+            BicerinError::Internal(msg) => {
+                tracing::error!(error = %msg, "internal server error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "M_UNKNOWN".to_string(),
+                    "Internal server error".to_string(),
+                )
+            }
+            BicerinError::DatabaseError(msg) => {
+                tracing::error!(error = %msg, "database error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "M_UNKNOWN".to_string(),
+                    "Internal server error".to_string(),
+                )
+            }
+            BicerinError::MatrixError { errcode, error } => {
+                (status_for_matrix_errcode(&errcode), errcode, error)
+            }
+            BicerinError::UiaRequired(_) | BicerinError::WrongRoomKeysVersion { .. } => {
+                unreachable!("handled above")
+            }
         };
 
-        let body = Json(json!({
-            "errcode": errcode,
-            "error": error_message,
-        }));
-
-        (status, body).into_response()
+        matrix_json(status, &errcode, &error_message)
     }
 }
 
@@ -116,8 +156,18 @@ pub type BicerinResult<T> = Result<T, BicerinError>;
 
 #[cfg(test)]
 mod tests {
-    use super::BicerinError;
-    use axum::{http::StatusCode, response::IntoResponse};
+    use super::{status_for_matrix_errcode, BicerinError};
+    use axum::{
+        http::StatusCode,
+        response::{IntoResponse, Response},
+    };
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
 
     #[test]
     fn common_errors_map_to_matrix_http_statuses() {
@@ -133,10 +183,11 @@ mod tests {
             BicerinError::Forbidden.into_response().status(),
             StatusCode::FORBIDDEN
         );
-        assert_eq!(
-            BicerinError::RateLimited.into_response().status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        let limited = BicerinError::RateLimited.into_response();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER));
         assert_eq!(
             BicerinError::Internal("failure".into())
                 .into_response()
@@ -164,6 +215,68 @@ mod tests {
             invalid_username.into_response().status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn all_known_error_codes_have_non_500_statuses() {
+        for code in [
+            "M_MISSING_TOKEN",
+            "M_UNKNOWN_TOKEN",
+            "M_UNAUTHORIZED",
+            "M_FORBIDDEN",
+            "M_EXCLUSIVE",
+            "M_USER_DEACTIVATED",
+            "M_WRONG_ROOM_KEYS_VERSION",
+            "M_NOT_FOUND",
+            "M_UNRECOGNIZED",
+            "M_LIMIT_EXCEEDED",
+            "M_TOO_LARGE",
+            "M_BAD_JSON",
+            "M_NOT_JSON",
+            "M_BAD_ALIAS",
+            "M_INVALID_PARAM",
+            "M_MISSING_PARAM",
+            "M_INVALID_ROOM_STATE",
+            "M_UNSUPPORTED_ROOM_VERSION",
+            "M_INCOMPATIBLE_ROOM_VERSION",
+            "M_INVALID_SIGNATURE",
+            "M_WEAK_PASSWORD",
+            "M_USER_IN_USE",
+            "M_INVALID_USERNAME",
+            "M_ROOM_IN_USE",
+            "M_UNKNOWN",
+        ] {
+            assert_ne!(
+                status_for_matrix_errcode(code),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{code} should not map to 500"
+            );
+        }
+    }
+
+    #[test]
+    fn weak_passwords_are_bad_requests_and_exclusive_is_forbidden() {
+        let weak = BicerinError::MatrixError {
+            errcode: "M_WEAK_PASSWORD".into(),
+            error: "weak".into(),
+        };
+        let exclusive = BicerinError::MatrixError {
+            errcode: "M_EXCLUSIVE".into(),
+            error: "exclusive".into(),
+        };
+        assert_eq!(weak.into_response().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(exclusive.into_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn internal_errors_do_not_leak_details() {
+        let response =
+            BicerinError::DatabaseError("password=hunter2 host=db".into()).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(response).await;
+        assert_eq!(body["errcode"], "M_UNKNOWN");
+        assert_eq!(body["error"], "Internal server error");
+        assert!(!body.to_string().contains("hunter2"));
     }
 
     #[test]

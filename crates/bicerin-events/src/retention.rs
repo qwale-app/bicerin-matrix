@@ -2,6 +2,7 @@
 //!  * `max_event_age_days`: drop non-state events (messages, reactions, ...) older than this.
 //!  * `prune_empty_rooms`: delete rooms nobody is in, and rooms with no messages and no regular user.
 //!  * `prune_inactive_rooms_days`: delete rooms with no activity for this long.
+//!
 //! Pruned rooms are removed completely (state, members, events). Bridges that still reference a pruned room need
 //! to recreate it.
 
@@ -63,7 +64,11 @@ pub async fn run_once(
         None => 0,
     };
     let mut rooms_removed = 0;
-    if config.prune_empty_rooms || config.prune_inactive_rooms_days.is_some_and(|days| days > 0) {
+    if config.prune_empty_rooms
+        || config
+            .prune_inactive_rooms_days
+            .is_some_and(|days| days > 0)
+    {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let appservices = bicerin_storage::appservice::list_appservices(store).await?;
         let is_regular = |user: &str| {
@@ -99,7 +104,12 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000;
     const HOUR: i64 = 3_600_000;
 
-    fn room(id: &str, age_ms: i64, members: &[&str], last_message_age_ms: Option<i64>) -> RoomActivity {
+    fn room(
+        id: &str,
+        age_ms: i64,
+        members: &[&str],
+        last_message_age_ms: Option<i64>,
+    ) -> RoomActivity {
         RoomActivity {
             room_id: id.to_string(),
             created_ts: NOW - age_ms,
@@ -123,8 +133,14 @@ mod tests {
 
     #[test]
     fn prunes_rooms_nobody_is_in_but_not_brand_new_ones() {
-        let rooms = [room("!old", 48 * HOUR, &[], None), room("!new", HOUR, &[], None)];
-        assert_eq!(rooms_to_prune(&rooms, regular, NOW, &config()), vec!["!old"]);
+        let rooms = [
+            room("!old", 48 * HOUR, &[], None),
+            room("!new", HOUR, &[], None),
+        ];
+        assert_eq!(
+            rooms_to_prune(&rooms, regular, NOW, &config()),
+            vec!["!old"]
+        );
     }
 
     #[test]
@@ -134,16 +150,32 @@ mod tests {
             room("!human", 48 * HOUR, &["@alice:x", "@ghost_a:x"], None),
             room("!talked", 48 * HOUR, &["@ghost_a:x"], Some(HOUR)),
         ];
-        assert_eq!(rooms_to_prune(&rooms, regular, NOW, &config()), vec!["!ghosts"]);
+        assert_eq!(
+            rooms_to_prune(&rooms, regular, NOW, &config()),
+            vec!["!ghosts"]
+        );
     }
 
     #[test]
     fn prunes_rooms_inactive_for_more_than_the_configured_days() {
         let rooms = [
-            room("!stale", 800 * 24 * HOUR, &["@alice:x"], Some(400 * 24 * HOUR)),
-            room("!fresh", 800 * 24 * HOUR, &["@alice:x"], Some(10 * 24 * HOUR)),
+            room(
+                "!stale",
+                800 * 24 * HOUR,
+                &["@alice:x"],
+                Some(400 * 24 * HOUR),
+            ),
+            room(
+                "!fresh",
+                800 * 24 * HOUR,
+                &["@alice:x"],
+                Some(10 * 24 * HOUR),
+            ),
         ];
-        assert_eq!(rooms_to_prune(&rooms, regular, NOW, &config()), vec!["!stale"]);
+        assert_eq!(
+            rooms_to_prune(&rooms, regular, NOW, &config()),
+            vec!["!stale"]
+        );
     }
 
     #[test]

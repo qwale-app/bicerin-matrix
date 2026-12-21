@@ -1,5 +1,6 @@
-use crate::{extract::AuthUser, state::AppState, util::*};
+use crate::{extract::AuthUser, state::AppState, uia, util::*};
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::HeaderMap,
     Json,
@@ -7,6 +8,8 @@ use axum::{
 use bicerin_error::{BicerinError, BicerinResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+const MAX_DELETE_DEVICES: usize = 100;
 
 pub async fn get_versions() -> Json<Value> {
     Json(json!({
@@ -27,11 +30,18 @@ pub async fn well_known_client(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-pub async fn get_capabilities() -> Json<Value> {
+pub async fn get_capabilities(State(state): State<AppState>) -> Json<Value> {
+    let mut available = serde_json::Map::new();
+    for version in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"] {
+        available.insert(version.to_string(), json!("stable"));
+    }
     Json(json!({
         "capabilities": {
             "m.change_password": { "enabled": true },
-            "m.room_versions": { "default": "10", "available": { "10": "stable" } },
+            "m.room_versions": {
+                "default": state.default_room_version,
+                "available": available
+            },
             "m.set_displayname": { "enabled": true },
             "m.set_avatar_url": { "enabled": true }
         }
@@ -89,9 +99,11 @@ pub async fn login(
         .ok_or_else(|| BicerinError::BadRequest("missing password".to_string()))?;
 
     let user_id = normalize_user_id(&username, &state.server_name);
-    let user = bicerin_storage::users::get_user(&state.pool, &user_id)
-        .await
-        .map_err(|_| BicerinError::Forbidden)?;
+    let user = match bicerin_storage::users::get_user(&state.pool, &user_id).await {
+        Ok(user) => user,
+        Err(bicerin_storage::db::StorageError::NotFound) => return Err(BicerinError::Forbidden),
+        Err(error) => return Err(BicerinError::Internal(error.to_string())),
+    };
     if user.is_deactivated {
         return Err(BicerinError::MatrixError {
             errcode: "M_USER_DEACTIVATED".to_string(),
@@ -102,11 +114,11 @@ pub async fn login(
         .password_hash
         .as_deref()
         .ok_or(BicerinError::Forbidden)?;
-    if !bicerin_auth::password::verify_password(&password, hash) {
+    if !bicerin_auth::password::verify_password_async(password, hash.to_string()).await {
         return Err(BicerinError::Forbidden);
     }
 
-    let (access_token, device_id) = issue_session(
+    let (access_token, device_id, refresh_token) = issue_session(
         &state,
         &user_id,
         body.device_id,
@@ -116,9 +128,51 @@ pub async fn login(
 
     Ok(Json(json!({
         "access_token": access_token,
+        "refresh_token": refresh_token,
         "device_id": device_id,
         "user_id": user_id,
     })))
+}
+
+async fn ensure_appservice_target(state: &AppState, user_id: &str) -> BicerinResult<()> {
+    match bicerin_storage::users::get_user(&state.pool, user_id).await {
+        Ok(user) => {
+            if user.is_deactivated {
+                return Err(BicerinError::MatrixError {
+                    errcode: "M_USER_DEACTIVATED".to_string(),
+                    error: "This account has been deactivated".to_string(),
+                });
+            }
+            Ok(())
+        }
+        Err(bicerin_storage::db::StorageError::NotFound) => {
+            let localpart = user_id
+                .strip_prefix('@')
+                .and_then(|rest| rest.split(':').next())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| BicerinError::MatrixError {
+                    errcode: "M_EXCLUSIVE".to_string(),
+                    error: "Invalid appservice user ID".to_string(),
+                })?
+                .to_string();
+            bicerin_storage::users::create_user(
+                &state.pool,
+                &bicerin_storage::users::UserRecord {
+                    user_id: user_id.to_string(),
+                    localpart,
+                    password_hash: None,
+                    display_name: None,
+                    avatar_url: None,
+                    is_guest: false,
+                    is_deactivated: false,
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .or_else(ignore_user_exists)
+        }
+        Err(error) => Err(BicerinError::Internal(error.to_string())),
+    }
 }
 
 /// `m.login.application_service`: the request must be authenticated with the
@@ -134,6 +188,8 @@ async fn login_as_appservice(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
         .ok_or_else(|| BicerinError::MatrixError {
             errcode: "M_MISSING_TOKEN".to_string(),
             error: "Missing appservice access token".to_string(),
@@ -141,13 +197,26 @@ async fn login_as_appservice(
 
     let appservice = bicerin_storage::appservice::get_appservice_by_as_token(&state.pool, as_token)
         .await
-        .map_err(|_| BicerinError::Forbidden)?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::Forbidden,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
 
     let bot_user_id = bicerin_storage::appservice::bot_user_id(&appservice, &state.server_name);
     let user_id = match body.identifier.and_then(|i| i.user).or(body.user) {
         Some(username) => normalize_user_id(&username, &state.server_name),
         None => bot_user_id.clone(),
     };
+    let target_server = user_id
+        .strip_prefix('@')
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, server)| server);
+    if target_server != Some(state.server_name.as_str()) {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_EXCLUSIVE".to_string(),
+            error: "Appservice user IDs must belong to this homeserver".to_string(),
+        });
+    }
 
     if !bicerin_storage::appservice::owns_user(&appservice, &state.server_name, &user_id) {
         return Err(BicerinError::MatrixError {
@@ -156,33 +225,9 @@ async fn login_as_appservice(
         });
     }
 
-    if bicerin_storage::users::get_user(&state.pool, &user_id)
-        .await
-        .is_err()
-    {
-        let localpart = user_id
-            .strip_prefix('@')
-            .and_then(|rest| rest.split(':').next())
-            .unwrap_or(&user_id)
-            .to_string();
-        bicerin_storage::users::create_user(
-            &state.pool,
-            &bicerin_storage::users::UserRecord {
-                user_id: user_id.clone(),
-                localpart,
-                password_hash: None,
-                display_name: None,
-                avatar_url: None,
-                is_guest: false,
-                is_deactivated: false,
-                created_at: chrono::Utc::now(),
-            },
-        )
-        .await
-        .or_else(ignore_user_exists)?;
-    }
+    ensure_appservice_target(&state, &user_id).await?;
 
-    let (access_token, device_id) = issue_session(
+    let (access_token, device_id, refresh_token) = issue_session(
         &state,
         &user_id,
         body.device_id,
@@ -192,17 +237,117 @@ async fn login_as_appservice(
 
     Ok(Json(json!({
         "access_token": access_token,
+        "refresh_token": refresh_token,
         "device_id": device_id,
         "user_id": user_id,
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RefreshTokenBody {
+    pub refresh_token: String,
+}
+
+fn invalid_refresh_token() -> BicerinError {
+    BicerinError::MatrixError {
+        errcode: "M_UNKNOWN_TOKEN".to_string(),
+        error: "Invalid or expired refresh token".to_string(),
+    }
+}
+
+/// `POST /refresh`: exchanges a rotating refresh token for a new access token
+/// and a new refresh token. The presented token is consumed atomically.
+pub async fn refresh_token(
+    State(state): State<AppState>,
+    Json(body): Json<RefreshTokenBody>,
+) -> BicerinResult<Json<Value>> {
+    let refresh_token = body.refresh_token.trim();
+    if refresh_token.is_empty() || refresh_token.len() > 512 {
+        return Err(invalid_refresh_token());
+    }
+    let token_hash = bicerin_types::auth::hash_access_token(refresh_token).to_string();
+    let Some(record) = bicerin_storage::users::consume_refresh_token(&state.pool, &token_hash)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?
+    else {
+        return Err(invalid_refresh_token());
+    };
+    if record
+        .expires_at
+        .is_some_and(|expires_at| expires_at < chrono::Utc::now())
+    {
+        return Err(invalid_refresh_token());
+    }
+    let user = match bicerin_storage::users::get_user(&state.pool, &record.user_id).await {
+        Ok(user) if !user.is_deactivated => user,
+        Ok(_) => {
+            return Err(BicerinError::MatrixError {
+                errcode: "M_USER_DEACTIVATED".to_string(),
+                error: "This account has been deactivated".to_string(),
+            });
+        }
+        Err(bicerin_storage::db::StorageError::NotFound) => return Err(invalid_refresh_token()),
+        Err(error) => return Err(BicerinError::Internal(error.to_string())),
+    };
+    if bicerin_storage::users::get_device(&state.pool, &user.user_id, &record.device_id)
+        .await
+        .is_err()
+    {
+        return Err(invalid_refresh_token());
+    }
+
+    let access_token = bicerin_auth::token::generate_access_token();
+    let access_hash = bicerin_types::auth::hash_access_token(&access_token).to_string();
+    let now = chrono::Utc::now();
+    bicerin_storage::users::create_access_token(
+        &state.pool,
+        &bicerin_storage::users::AccessTokenRecord {
+            token_hash: access_hash,
+            user_id: user.user_id.clone(),
+            device_id: record.device_id.clone(),
+            created_at: now,
+            expires_at: None,
+            last_used_at: None,
+        },
+    )
+    .await
+    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+
+    let new_refresh_token = bicerin_auth::token::generate_access_token();
+    let new_refresh_hash = bicerin_types::auth::hash_access_token(&new_refresh_token).to_string();
+    bicerin_storage::users::create_refresh_token(
+        &state.pool,
+        &bicerin_storage::users::RefreshTokenRecord {
+            token_hash: new_refresh_hash,
+            user_id: user.user_id,
+            device_id: record.device_id,
+            created_at: now,
+            expires_at: Some(now + chrono::Duration::days(30)),
+        },
+    )
+    .await
+    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+
+    Ok(Json(json!({
+        "access_token": access_token,
+        "refresh_token": new_refresh_token,
+        "token_type": "Bearer",
+    })))
+}
+
 pub async fn logout(user: AuthUser, State(state): State<AppState>) -> BicerinResult<Json<Value>> {
+    if user.is_appservice {
+        return Ok(Json(json!({})));
+    }
     let hash = bicerin_types::auth::hash_access_token(&user.access_token).to_string();
     bicerin_storage::users::delete_access_token(&state.pool, &hash)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    cleanup_device(&state, &user.user_id, &user.device_id).await?;
     state.auth.invalidate_token(&user.access_token).await;
+    state
+        .auth
+        .invalidate_device_tokens(&user.user_id, &user.device_id);
     Ok(Json(json!({})))
 }
 
@@ -213,14 +358,21 @@ pub async fn logout_all(
     bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user.user_id)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_refresh_tokens_for_user(&state.pool, &user.user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_all_devices(&state.pool, &user.user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::crypto::delete_all_user_crypto(&state.pool, &user.user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::client_data::delete_to_device_messages_for_user(&state.pool, &user.user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
     state.auth.invalidate_user_tokens(&user.user_id);
+    super::websocket::revoke_user(&user.user_id);
     Ok(Json(json!({})))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AuthData {
-    #[serde(rename = "type")]
-    pub auth_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -233,7 +385,9 @@ pub struct RegisterRequest {
     pub initial_device_display_name: Option<String>,
     #[serde(default)]
     pub inhibit_login: bool,
-    pub auth: Option<AuthData>,
+    /// UIA auth object (`type`, `session`, ...). Kept as a raw JSON value so
+    /// unknown Matrix auth fields are preserved for the UIA stage.
+    pub auth: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -277,12 +431,12 @@ pub async fn register(
             },
         )
         .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        .map_err(user_creation_error)?;
 
         if body.inhibit_login {
             return Ok(Json(json!({ "user_id": user_id })));
         }
-        let (access_token, device_id) = issue_session(
+        let (access_token, device_id, refresh_token) = issue_session(
             &state,
             &user_id,
             body.device_id,
@@ -291,6 +445,7 @@ pub async fn register(
         .await?;
         return Ok(Json(json!({
             "access_token": access_token,
+            "refresh_token": refresh_token,
             "device_id": device_id,
             "user_id": user_id,
         })));
@@ -303,19 +458,22 @@ pub async fn register(
         });
     }
 
-    let completed_dummy = body
+    if let Some(username) = body.username.as_deref() {
+        validate_localpart(username)?;
+    }
+    let scope = format!("register:{}", body.username.as_deref().unwrap_or(""));
+    let session = body
         .auth
         .as_ref()
-        .map(|a| a.auth_type.as_deref() == Some("m.login.dummy"))
-        .unwrap_or(false);
-
-    if !completed_dummy {
-        let session = uuid::Uuid::new_v4().simple().to_string();
-        return Err(BicerinError::UiaRequired(json!({
-            "flows": [ { "stages": [ "m.login.dummy" ] } ],
-            "params": {},
-            "session": session,
-        })));
+        .and_then(|auth| auth.get("session"))
+        .and_then(Value::as_str);
+    let auth_type = body
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.get("type"))
+        .and_then(Value::as_str);
+    if auth_type != Some("m.login.dummy") || !uia::check_dummy(&scope, session) {
+        return Err(uia::dummy_challenge(&scope));
     }
 
     let localpart = match body.username {
@@ -327,19 +485,22 @@ pub async fn register(
     let password = body
         .password
         .ok_or_else(|| BicerinError::BadRequest("missing password".to_string()))?;
+    bicerin_auth::password::validate_password(&password)?;
 
     let user_id = format!("@{}:{}", localpart, state.server_name);
-    if bicerin_storage::users::get_user(&state.pool, &user_id)
-        .await
-        .is_ok()
-    {
-        return Err(BicerinError::MatrixError {
-            errcode: "M_USER_IN_USE".to_string(),
-            error: "Desired user ID is already taken.".to_string(),
-        });
+    match bicerin_storage::users::get_user(&state.pool, &user_id).await {
+        Ok(_) => {
+            return Err(BicerinError::MatrixError {
+                errcode: "M_USER_IN_USE".to_string(),
+                error: "Desired user ID is already taken.".to_string(),
+            });
+        }
+        Err(bicerin_storage::db::StorageError::NotFound) => {}
+        Err(error) => return Err(BicerinError::Internal(error.to_string())),
     }
 
-    let password_hash = bicerin_auth::password::hash_password(&password)
+    let password_hash = bicerin_auth::password::hash_password_async(password)
+        .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
     bicerin_storage::users::create_user(
@@ -362,7 +523,7 @@ pub async fn register(
         return Ok(Json(json!({ "user_id": user_id })));
     }
 
-    let (access_token, device_id) = issue_session(
+    let (access_token, device_id, refresh_token) = issue_session(
         &state,
         &user_id,
         body.device_id,
@@ -372,18 +533,14 @@ pub async fn register(
 
     Ok(Json(json!({
         "access_token": access_token,
+        "refresh_token": refresh_token,
         "device_id": device_id,
         "user_id": user_id,
     })))
 }
 
 /// `m.login.application_service`-authenticated registration: the standard
-/// mechanism mautrix/matrix-appservice-bridge use to provision ghost users
-/// (`Intent.ensure_registered`/`IntentAPI.ensure_registered`). Authenticated
-/// via the appservice's own `as_token`, not UIA — bypasses
-/// `registration_enabled` since this isn't public signup. Idempotent: an
-/// already-registered ghost still succeeds instead of `M_USER_IN_USE`, since
-/// bridges call this on every startup.
+/// mechanism mautrix/matrix-appservice-bridge use to provision ghost users.
 async fn register_as_appservice(
     state: AppState,
     headers: HeaderMap,
@@ -393,6 +550,8 @@ async fn register_as_appservice(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
         .ok_or_else(|| BicerinError::MatrixError {
             errcode: "M_MISSING_TOKEN".to_string(),
             error: "Missing appservice access token".to_string(),
@@ -400,7 +559,10 @@ async fn register_as_appservice(
 
     let appservice = bicerin_storage::appservice::get_appservice_by_as_token(&state.pool, as_token)
         .await
-        .map_err(|_| BicerinError::Forbidden)?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::Forbidden,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
 
     let localpart = body
         .username
@@ -415,32 +577,13 @@ async fn register_as_appservice(
         });
     }
 
-    if bicerin_storage::users::get_user(&state.pool, &user_id)
-        .await
-        .is_err()
-    {
-        bicerin_storage::users::create_user(
-            &state.pool,
-            &bicerin_storage::users::UserRecord {
-                user_id: user_id.clone(),
-                localpart,
-                password_hash: None,
-                display_name: None,
-                avatar_url: None,
-                is_guest: false,
-                is_deactivated: false,
-                created_at: chrono::Utc::now(),
-            },
-        )
-        .await
-        .or_else(ignore_user_exists)?;
-    }
+    ensure_appservice_target(&state, &user_id).await?;
 
     if body.inhibit_login {
         return Ok(Json(json!({ "user_id": user_id })));
     }
 
-    let (access_token, device_id) = issue_session(
+    let (access_token, device_id, refresh_token) = issue_session(
         &state,
         &user_id,
         body.device_id,
@@ -450,6 +593,7 @@ async fn register_as_appservice(
 
     Ok(Json(json!({
         "access_token": access_token,
+        "refresh_token": refresh_token,
         "device_id": device_id,
         "user_id": user_id,
     })))
@@ -466,110 +610,132 @@ pub async fn register_available(
 ) -> BicerinResult<Json<Value>> {
     validate_localpart(&query.username)?;
     let user_id = format!("@{}:{}", query.username, state.server_name);
-    if bicerin_storage::users::get_user(&state.pool, &user_id)
-        .await
-        .is_ok()
-    {
-        return Err(BicerinError::MatrixError {
+    match bicerin_storage::users::get_user(&state.pool, &user_id).await {
+        Ok(_) => Err(BicerinError::MatrixError {
             errcode: "M_USER_IN_USE".to_string(),
             error: "Desired user ID is already taken.".to_string(),
-        });
+        }),
+        Err(bicerin_storage::db::StorageError::NotFound) => Ok(Json(json!({ "available": true }))),
+        Err(error) => Err(BicerinError::Internal(error.to_string())),
     }
-    Ok(Json(json!({ "available": true })))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ChangePasswordBody {
     pub new_password: String,
-    pub auth: Option<PasswordAuth>,
+    /// Raw Matrix UIA auth object.
+    pub auth: Option<Value>,
+    /// Matrix default is true: revoke all sessions on password change.
+    pub logout_devices: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct PasswordAuth {
-    pub password: Option<String>,
-}
-
-/// `POST /account/password`. The current password is required in `auth` even though the
-/// request is already authenticated, so a stolen access token (or an appservice acting
-/// for the user) can't take over the account. All of the user's sessions are signed out.
+/// `POST /account/password`. Requires a password UIA stage, then updates the
+/// hash and (by default) revokes every access token for the user.
 pub async fn change_password(
     user: AuthUser,
     State(state): State<AppState>,
     Json(body): Json<ChangePasswordBody>,
 ) -> BicerinResult<Json<Value>> {
-    if body.new_password.len() < 8 || body.new_password.len() > 256 {
-        return Err(BicerinError::MatrixError {
-            errcode: "M_WEAK_PASSWORD".to_string(),
-            error: "Password must be between 8 and 256 characters".to_string(),
-        });
-    }
-    let current = body
-        .auth
-        .and_then(|auth| auth.password)
-        .ok_or(BicerinError::Forbidden)?;
+    bicerin_auth::password::validate_password(&body.new_password)?;
+    uia::require_password_for_user(&state, &user, body.auth.as_ref()).await?;
 
-    let record = bicerin_storage::users::get_user(&state.pool, &user.user_id)
+    let new_hash = bicerin_auth::password::hash_password_async(body.new_password)
         .await
-        .map_err(|_| BicerinError::Forbidden)?;
-    let hash = record
-        .password_hash
-        .as_deref()
-        .ok_or(BicerinError::Forbidden)?;
-    if !bicerin_auth::password::verify_password(&current, hash) {
-        return Err(BicerinError::Forbidden);
-    }
-
-    let new_hash = bicerin_auth::password::hash_password(&body.new_password)
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
     bicerin_storage::users::update_password_hash(&state.pool, &user.user_id, &new_hash)
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user.user_id)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    state.auth.invalidate_user_tokens(&user.user_id);
+
+    if body.logout_devices.unwrap_or(true) {
+        bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user.user_id)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        bicerin_storage::users::delete_refresh_tokens_for_user(&state.pool, &user.user_id)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        state.auth.invalidate_user_tokens(&user.user_id);
+        super::websocket::revoke_user(&user.user_id);
+    }
     Ok(Json(json!({})))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub struct DeactivateBody {
-    pub auth: Option<PasswordAuth>,
+    /// Raw Matrix UIA auth object.
+    pub auth: Option<Value>,
 }
 
-/// `POST /account/deactivate`. Requires the current password; signs out every session and blocks future logins.
+/// Removes credentials, crypto material, pushers, to-device messages, and room
+/// memberships for a deactivated account. Shared by user and admin deactivation.
+pub async fn deactivate_user_and_cleanup(state: &AppState, user_id: &str) -> BicerinResult<()> {
+    if let Ok(rooms) = bicerin_storage::rooms::get_joined_rooms(&state.pool, user_id).await {
+        for room_id in rooms {
+            let reservation = match bicerin_storage::events::reserve_stream_id(&state.pool).await {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    tracing::warn!(error = %error, room_id, user_id, "deactivation: failed to reserve stream position");
+                    continue;
+                }
+            };
+            let stream_id = reservation.id();
+            let result = state
+                .rooms
+                .leave_room(&room_id, user_id, &state.server_name, stream_id)
+                .await;
+            drop(reservation);
+            match result {
+                Ok(_) => state.sync_bus.notify(room_id, stream_id),
+                Err(error) => {
+                    tracing::warn!(error = ?error, room_id, user_id, "deactivation: failed to leave room")
+                }
+            }
+        }
+    }
+
+    bicerin_storage::users::set_user_deactivated(&state.pool, user_id, true)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_access_tokens_for_user(&state.pool, user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_refresh_tokens_for_user(&state.pool, user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_all_devices(&state.pool, user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::crypto::delete_all_user_crypto(&state.pool, user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::client_data::delete_to_device_messages_for_user(&state.pool, user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::push::delete_pushers_for_user(&state.pool, user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    state.auth.invalidate_user_tokens(user_id);
+    super::websocket::revoke_user(user_id);
+    Ok(())
+}
+
+/// `POST /account/deactivate`. Requires password UIA and performs full cleanup.
 pub async fn deactivate_account(
     user: AuthUser,
     State(state): State<AppState>,
     Json(body): Json<DeactivateBody>,
 ) -> BicerinResult<Json<Value>> {
-    let current = body
-        .auth
-        .and_then(|auth| auth.password)
-        .ok_or(BicerinError::Forbidden)?;
-    let record = bicerin_storage::users::get_user(&state.pool, &user.user_id)
-        .await
-        .map_err(|_| BicerinError::Forbidden)?;
-    let hash = record
-        .password_hash
-        .as_deref()
-        .ok_or(BicerinError::Forbidden)?;
-    if !bicerin_auth::password::verify_password(&current, hash) {
-        return Err(BicerinError::Forbidden);
-    }
-
-    bicerin_storage::users::set_user_deactivated(&state.pool, &user.user_id, true)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    bicerin_storage::users::delete_access_tokens_for_user(&state.pool, &user.user_id)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    state.auth.invalidate_user_tokens(&user.user_id);
+    uia::require_password_for_user(&state, &user, body.auth.as_ref()).await?;
+    deactivate_user_and_cleanup(&state, &user.user_id).await?;
     Ok(Json(json!({ "id_server_unbind_result": "no-support" })))
 }
+
 pub async fn whoami(user: AuthUser, State(state): State<AppState>) -> BicerinResult<Json<Value>> {
     let record = bicerin_storage::users::get_user(&state.pool, &user.user_id)
         .await
-        .map_err(|_| BicerinError::Unauthorized)?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::Unauthorized,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
     Ok(Json(json!({
         "user_id": user.user_id,
         "device_id": user.device_id,
@@ -582,8 +748,26 @@ async fn issue_session(
     user_id: &str,
     device_id: Option<String>,
     display_name: Option<String>,
-) -> BicerinResult<(String, String)> {
-    let device_id = device_id.unwrap_or_else(bicerin_auth::token::generate_device_id);
+) -> BicerinResult<(String, String, String)> {
+    let device_id = match device_id {
+        Some(device_id) => {
+            let device_id = device_id.trim().to_string();
+            if device_id.is_empty() || device_id.eq_ignore_ascii_case("APPSERVICE") {
+                return Err(BicerinError::MatrixError {
+                    errcode: "M_INVALID_PARAM".to_string(),
+                    error: "Reserved or empty device_id".to_string(),
+                });
+            }
+            if device_id.len() > 255 || device_id.chars().any(|c| c.is_control()) {
+                return Err(BicerinError::MatrixError {
+                    errcode: "M_INVALID_PARAM".to_string(),
+                    error: "Invalid device_id".to_string(),
+                });
+            }
+            device_id
+        }
+        None => bicerin_auth::token::generate_device_id(),
+    };
 
     bicerin_storage::users::create_device(
         &state.pool,
@@ -616,7 +800,23 @@ async fn issue_session(
     .await
     .map_err(|e| BicerinError::Internal(e.to_string()))?;
 
-    Ok((access_token, device_id))
+    let refresh_token = bicerin_auth::token::generate_access_token();
+    let refresh_hash = bicerin_types::auth::hash_access_token(&refresh_token).to_string();
+    let now = chrono::Utc::now();
+    bicerin_storage::users::create_refresh_token(
+        &state.pool,
+        &bicerin_storage::users::RefreshTokenRecord {
+            token_hash: refresh_hash,
+            user_id: user_id.to_string(),
+            device_id: device_id.clone(),
+            created_at: now,
+            expires_at: Some(now + chrono::Duration::days(30)),
+        },
+    )
+    .await
+    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+
+    Ok((access_token, device_id, refresh_token))
 }
 
 // --- Profile -----------------------------------------------------------
@@ -627,7 +827,10 @@ pub async fn get_profile(
 ) -> BicerinResult<Json<Value>> {
     let record = bicerin_storage::users::get_user(&state.pool, &user_id)
         .await
-        .map_err(|_| BicerinError::NotFound)?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::NotFound,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
     Ok(Json(
         json!({ "displayname": record.display_name, "avatar_url": record.avatar_url }),
     ))
@@ -639,7 +842,10 @@ pub async fn get_display_name(
 ) -> BicerinResult<Json<Value>> {
     let record = bicerin_storage::users::get_user(&state.pool, &user_id)
         .await
-        .map_err(|_| BicerinError::NotFound)?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::NotFound,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
     Ok(Json(json!({ "displayname": record.display_name })))
 }
 
@@ -660,6 +866,21 @@ pub async fn set_display_name(
     bicerin_storage::users::update_display_name(&state.pool, &user_id, body.displayname.as_deref())
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let record = bicerin_storage::users::get_user(&state.pool, &user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let changed = state
+        .rooms
+        .update_member_profile(
+            &user_id,
+            record.display_name.as_deref(),
+            record.avatar_url.as_deref(),
+            &state.server_name,
+        )
+        .await?;
+    for (room_id, stream_id) in changed {
+        state.sync_bus.notify(room_id, stream_id);
+    }
     Ok(Json(json!({})))
 }
 
@@ -669,7 +890,10 @@ pub async fn get_avatar_url(
 ) -> BicerinResult<Json<Value>> {
     let record = bicerin_storage::users::get_user(&state.pool, &user_id)
         .await
-        .map_err(|_| BicerinError::NotFound)?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::NotFound,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
     Ok(Json(json!({ "avatar_url": record.avatar_url })))
 }
 
@@ -690,6 +914,21 @@ pub async fn set_avatar_url(
     bicerin_storage::users::update_avatar_url(&state.pool, &user_id, body.avatar_url.as_deref())
         .await
         .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let record = bicerin_storage::users::get_user(&state.pool, &user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    let changed = state
+        .rooms
+        .update_member_profile(
+            &user_id,
+            record.display_name.as_deref(),
+            record.avatar_url.as_deref(),
+            &state.server_name,
+        )
+        .await?;
+    for (room_id, stream_id) in changed {
+        state.sync_bus.notify(room_id, stream_id);
+    }
     Ok(Json(json!({})))
 }
 
@@ -713,7 +952,10 @@ pub async fn get_device(
 ) -> BicerinResult<Json<Value>> {
     let device = bicerin_storage::users::get_device(&state.pool, &user.user_id, &device_id)
         .await
-        .map_err(|_| BicerinError::NotFound)?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::NotFound,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
     Ok(Json(device_to_json(device)))
 }
 
@@ -736,53 +978,122 @@ pub async fn update_device(
             &name,
         )
         .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::NotFound,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
     }
     Ok(Json(json!({})))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DeleteDeviceBody {
+    pub auth: Option<Value>,
+}
+
+async fn cleanup_device(state: &AppState, user_id: &str, device_id: &str) -> BicerinResult<()> {
+    let had_identity_keys =
+        match bicerin_storage::crypto::get_device_keys(&state.pool, user_id, device_id).await {
+            Ok(_) => true,
+            Err(bicerin_storage::db::StorageError::NotFound) => false,
+            Err(error) => return Err(BicerinError::Internal(error.to_string())),
+        };
+    bicerin_storage::crypto::delete_device_crypto_material(&state.pool, user_id, device_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    if had_identity_keys {
+        let reservation = bicerin_storage::events::reserve_stream_id(&state.pool)
+            .await
+            .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        let stream_id = reservation.id();
+        bicerin_storage::cross_signing::record_device_change(
+            &state.pool,
+            user_id,
+            stream_id,
+            "changed",
+        )
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+        drop(reservation);
+        state.sync_bus.notify_all(stream_id);
+    }
+    bicerin_storage::client_data::delete_to_device_messages_for_device(
+        &state.pool,
+        user_id,
+        device_id,
+    )
+    .await
+    .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_access_tokens_for_device(&state.pool, user_id, device_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_refresh_tokens_for_device(&state.pool, user_id, device_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    bicerin_storage::users::delete_device(&state.pool, user_id, device_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    state.auth.invalidate_device_tokens(user_id, device_id);
+    super::websocket::revoke_device(user_id, device_id);
+    Ok(())
 }
 
 pub async fn delete_device(
     user: AuthUser,
     State(state): State<AppState>,
     Path(device_id): Path<String>,
+    body: Bytes,
 ) -> BicerinResult<Json<Value>> {
-    let had_identity_keys = match bicerin_storage::crypto::get_device_keys(
-        &state.pool,
-        &user.user_id,
-        &device_id,
-    )
-    .await
-    {
-        Ok(_) => true,
-        Err(bicerin_storage::db::StorageError::NotFound) => false,
-        Err(error) => return Err(BicerinError::Internal(error.to_string())),
+    let body: DeleteDeviceBody = if body.is_empty() {
+        DeleteDeviceBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| BicerinError::BadRequest(format!("invalid JSON body: {error}")))?
     };
-    bicerin_storage::crypto::delete_device_crypto_material(&state.pool, &user.user_id, &device_id)
+    uia::require_password_for_user(&state, &user, body.auth.as_ref()).await?;
+    bicerin_storage::users::get_device(&state.pool, &user.user_id, &device_id)
         .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    if had_identity_keys {
-        let stream_id = bicerin_storage::events::get_next_stream_id(&state.pool)
-            .await
-            .map_err(|e| BicerinError::Internal(e.to_string()))?;
-        bicerin_storage::cross_signing::record_device_change(
-            &state.pool,
-            &user.user_id,
-            stream_id,
-            "changed",
-        )
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-        state.sync_bus.notify_all(stream_id);
+        .map_err(|error| match error {
+            bicerin_storage::db::StorageError::NotFound => BicerinError::NotFound,
+            other => BicerinError::Internal(other.to_string()),
+        })?;
+    cleanup_device(&state, &user.user_id, &device_id).await?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteDevicesBody {
+    pub auth: Option<Value>,
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+pub async fn delete_devices(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<DeleteDevicesBody>,
+) -> BicerinResult<Json<Value>> {
+    uia::require_password_for_user(&state, &user, body.auth.as_ref()).await?;
+    let mut devices = body.devices;
+    devices.sort();
+    devices.dedup();
+    if devices.len() > MAX_DELETE_DEVICES {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_INVALID_PARAM".into(),
+            error: format!("At most {MAX_DELETE_DEVICES} devices can be deleted per request"),
+        });
     }
-    bicerin_storage::users::delete_access_tokens_for_device(&state.pool, &user.user_id, &device_id)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    bicerin_storage::users::delete_device(&state.pool, &user.user_id, &device_id)
-        .await
-        .map_err(|e| BicerinError::Internal(e.to_string()))?;
-    state
-        .auth
-        .invalidate_device_tokens(&user.user_id, &device_id);
+    for device_id in &devices {
+        bicerin_storage::users::get_device(&state.pool, &user.user_id, device_id)
+            .await
+            .map_err(|error| match error {
+                bicerin_storage::db::StorageError::NotFound => BicerinError::NotFound,
+                other => BicerinError::Internal(other.to_string()),
+            })?;
+    }
+    for device_id in &devices {
+        cleanup_device(&state, &user.user_id, device_id).await?;
+    }
     Ok(Json(json!({})))
 }
 

@@ -9,8 +9,39 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 const BACKUP_ALGORITHM: &str = "m.megolm_backup.v1.curve25519-aes-sha2";
+const MAX_BACKUP_ROOMS_PER_REQUEST: usize = 1000;
+const MAX_BACKUP_SESSIONS_PER_ROOM: usize = 1000;
+const MAX_BACKUP_SESSIONS_PER_REQUEST: usize = 5000;
+const MAX_SESSION_DATA_BYTES: usize = 256 * 1024;
+const MAX_AUTH_DATA_BYTES: usize = 64 * 1024;
+const MAX_BACKUP_ID_LEN: usize = 255;
+const MAX_SAFE_INDEX: i64 = 9_007_199_254_740_991;
+
+/// Serializes backup-version mutations within this process so the
+/// "current version" check and the write that follows cannot interleave with
+/// version creation/deletion. Multi-instance deployments still need a shared
+/// lock or user sharding.
+fn backup_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn too_large(message: impl Into<String>) -> BicerinError {
+    BicerinError::MatrixError {
+        errcode: "M_TOO_LARGE".into(),
+        error: message.into(),
+    }
+}
+
+fn invalid_param(message: impl Into<String>) -> BicerinError {
+    BicerinError::MatrixError {
+        errcode: "M_INVALID_PARAM".into(),
+        error: message.into(),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateBackupBody {
@@ -34,11 +65,22 @@ pub async fn create_version(
     State(state): State<AppState>,
     Json(body): Json<CreateBackupBody>,
 ) -> BicerinResult<Json<Value>> {
-    if body.algorithm != BACKUP_ALGORITHM || !body.auth_data.is_object() {
-        return Err(BicerinError::BadRequest(
-            "unsupported backup algorithm or invalid auth_data".into(),
-        ));
+    if body.algorithm != BACKUP_ALGORITHM {
+        return Err(invalid_param("unsupported backup algorithm"));
     }
+    validate_auth_data(&body.auth_data)?;
+    let _guard = backup_write_lock().lock().await;
+    let now = Utc::now();
+    let created_at =
+        match bicerin_storage::room_keys::get_current_version(&state.pool, &user.user_id)
+            .await
+            .map_err(internal)?
+        {
+            Some(current) if current.created_at >= now => {
+                current.created_at + chrono::Duration::milliseconds(1)
+            }
+            _ => now,
+        };
     let version = uuid::Uuid::new_v4().to_string();
     bicerin_storage::room_keys::create_version(
         &state.pool,
@@ -47,7 +89,7 @@ pub async fn create_version(
             version: version.clone(),
             algorithm: body.algorithm,
             auth_data: body.auth_data,
-            created_at: Utc::now(),
+            created_at,
         },
     )
     .await
@@ -80,11 +122,8 @@ pub async fn update_version(
     Path(version): Path<String>,
     Json(body): Json<UpdateBackupVersionBody>,
 ) -> BicerinResult<Json<Value>> {
-    if !body.auth_data.is_object() {
-        return Err(BicerinError::BadRequest(
-            "auth_data must be an object".into(),
-        ));
-    }
+    validate_auth_data(&body.auth_data)?;
+    let _guard = backup_write_lock().lock().await;
     let existing = bicerin_storage::room_keys::get_version(&state.pool, &user.user_id, &version)
         .await
         .map_err(internal)?
@@ -109,6 +148,24 @@ pub async fn update_version(
     Ok(Json(json!({})))
 }
 
+fn validate_auth_data(auth_data: &Value) -> BicerinResult<()> {
+    if !auth_data.is_object() {
+        return Err(BicerinError::BadRequest(
+            "auth_data must be an object".into(),
+        ));
+    }
+    if serde_json::to_vec(auth_data)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+        > MAX_AUTH_DATA_BYTES
+    {
+        return Err(too_large(format!(
+            "auth_data must not exceed {MAX_AUTH_DATA_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_backup_version_update(
     path_version: &str,
     existing_algorithm: &str,
@@ -116,16 +173,12 @@ fn validate_backup_version_update(
     requested_algorithm: &str,
 ) -> BicerinResult<()> {
     if requested_version.is_some_and(|requested| requested != path_version) {
-        return Err(BicerinError::MatrixError {
-            errcode: "M_INVALID_PARAM".into(),
-            error: "Version in the body must match the path version".into(),
-        });
+        return Err(invalid_param(
+            "Version in the body must match the path version",
+        ));
     }
     if requested_algorithm != existing_algorithm {
-        return Err(BicerinError::MatrixError {
-            errcode: "M_INVALID_PARAM".into(),
-            error: "Algorithm does not match the backup".into(),
-        });
+        return Err(invalid_param("Algorithm does not match the backup"));
     }
     Ok(())
 }
@@ -135,6 +188,7 @@ pub async fn delete_version(
     State(state): State<AppState>,
     Path(version): Path<String>,
 ) -> BicerinResult<Json<Value>> {
+    let _guard = backup_write_lock().lock().await;
     if !bicerin_storage::room_keys::delete_version(&state.pool, &user.user_id, &version)
         .await
         .map_err(internal)?
@@ -160,6 +214,12 @@ async fn required_version(
             "version query parameter is required".into(),
         ));
     };
+    if version.is_empty()
+        || version.len() > MAX_BACKUP_ID_LEN
+        || version.chars().any(char::is_control)
+    {
+        return Err(invalid_param("invalid backup version"));
+    }
     let current = bicerin_storage::room_keys::get_current_version(&state.pool, user_id)
         .await
         .map_err(internal)?
@@ -195,16 +255,40 @@ pub async fn put_keys(
     Query(query): Query<BackupVersionQuery>,
     Json(body): Json<BackupRoomsBody>,
 ) -> BicerinResult<Json<Value>> {
-    let version = required_version(&state, &user.user_id, query.version.as_deref(), true).await?;
-    let mut updated = 0u64;
-    for (room_id, room) in body.rooms {
-        for (session_id, data) in room.sessions {
-            validate_session_data(&data)?;
-            updated += write_session(&state, &user.user_id, &version, &room_id, &session_id, data)
-                .await? as u64;
+    // Validate every room/session before acquiring the lock or writing rows.
+    if body.rooms.len() > MAX_BACKUP_ROOMS_PER_REQUEST {
+        return Err(too_large(format!(
+            "at most {MAX_BACKUP_ROOMS_PER_REQUEST} rooms may be uploaded at once"
+        )));
+    }
+    let mut total_sessions = 0usize;
+    for (room_id, room) in &body.rooms {
+        bicerin_events::validation::validate_room_id(room_id)?;
+        if room.sessions.len() > MAX_BACKUP_SESSIONS_PER_ROOM {
+            return Err(too_large(format!(
+                "at most {MAX_BACKUP_SESSIONS_PER_ROOM} sessions may be uploaded per room"
+            )));
+        }
+        total_sessions = total_sessions.saturating_add(room.sessions.len());
+        if total_sessions > MAX_BACKUP_SESSIONS_PER_REQUEST {
+            return Err(too_large(format!(
+                "at most {MAX_BACKUP_SESSIONS_PER_REQUEST} sessions may be uploaded at once"
+            )));
+        }
+        for (session_id, data) in &room.sessions {
+            validate_session_id(session_id)?;
+            validate_session_data(data)?;
         }
     }
-    backup_update_response(&state, &user.user_id, &version, updated).await
+
+    let _guard = backup_write_lock().lock().await;
+    let version = required_version(&state, &user.user_id, query.version.as_deref(), true).await?;
+    for (room_id, room) in body.rooms {
+        for (session_id, data) in room.sessions {
+            write_session(&state, &user.user_id, &version, &room_id, &session_id, data).await?;
+        }
+    }
+    backup_update_response(&state, &user.user_id, &version).await
 }
 
 pub async fn put_room_keys(
@@ -214,14 +298,23 @@ pub async fn put_room_keys(
     Query(query): Query<BackupVersionQuery>,
     Json(body): Json<BackupRoomBody>,
 ) -> BicerinResult<Json<Value>> {
-    let version = required_version(&state, &user.user_id, query.version.as_deref(), true).await?;
-    let mut updated = 0u64;
-    for (session_id, data) in body.sessions {
-        validate_session_data(&data)?;
-        updated += write_session(&state, &user.user_id, &version, &room_id, &session_id, data)
-            .await? as u64;
+    bicerin_events::validation::validate_room_id(&room_id)?;
+    if body.sessions.len() > MAX_BACKUP_SESSIONS_PER_ROOM {
+        return Err(too_large(format!(
+            "at most {MAX_BACKUP_SESSIONS_PER_ROOM} sessions may be uploaded per room"
+        )));
     }
-    backup_update_response(&state, &user.user_id, &version, updated).await
+    for (session_id, data) in &body.sessions {
+        validate_session_id(session_id)?;
+        validate_session_data(data)?;
+    }
+
+    let _guard = backup_write_lock().lock().await;
+    let version = required_version(&state, &user.user_id, query.version.as_deref(), true).await?;
+    for (session_id, data) in body.sessions {
+        write_session(&state, &user.user_id, &version, &room_id, &session_id, data).await?;
+    }
+    backup_update_response(&state, &user.user_id, &version).await
 }
 
 pub async fn put_room_session(
@@ -231,26 +324,49 @@ pub async fn put_room_session(
     Query(query): Query<BackupVersionQuery>,
     Json(data): Json<Value>,
 ) -> BicerinResult<Json<Value>> {
-    let version = required_version(&state, &user.user_id, query.version.as_deref(), true).await?;
+    bicerin_events::validation::validate_room_id(&room_id)?;
+    validate_session_id(&session_id)?;
     validate_session_data(&data)?;
-    let updated =
-        write_session(&state, &user.user_id, &version, &room_id, &session_id, data).await? as u64;
-    backup_update_response(&state, &user.user_id, &version, updated).await
+
+    let _guard = backup_write_lock().lock().await;
+    let version = required_version(&state, &user.user_id, query.version.as_deref(), true).await?;
+    write_session(&state, &user.user_id, &version, &room_id, &session_id, data).await?;
+    backup_update_response(&state, &user.user_id, &version).await
+}
+
+fn validate_session_id(session_id: &str) -> BicerinResult<()> {
+    if session_id.is_empty()
+        || session_id.len() > MAX_BACKUP_ID_LEN
+        || session_id
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(BicerinError::BadRequest("invalid backup session ID".into()));
+    }
+    Ok(())
 }
 
 fn validate_session_data(data: &Value) -> BicerinResult<()> {
-    if !data
-        .get("first_message_index")
-        .and_then(Value::as_i64)
-        .is_some_and(|value| value >= 0)
-        || !data
-            .get("forwarded_count")
+    let valid_index = |field: &str| {
+        data.get(field)
             .and_then(Value::as_i64)
-            .is_some_and(|value| value >= 0)
+            .is_some_and(|value| (0..=MAX_SAFE_INDEX).contains(&value))
+    };
+    if !data.is_object()
+        || !valid_index("first_message_index")
+        || !valid_index("forwarded_count")
         || !data.get("is_verified").is_some_and(Value::is_boolean)
         || !data.get("session_data").is_some_and(Value::is_object)
     {
         return Err(BicerinError::BadRequest("backup session requires first_message_index, forwarded_count, is_verified, and session_data".into()));
+    }
+    let size = serde_json::to_vec(data)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX);
+    if size > MAX_SESSION_DATA_BYTES {
+        return Err(too_large(format!(
+            "backup session data must not exceed {MAX_SESSION_DATA_BYTES} bytes"
+        )));
     }
     Ok(())
 }
@@ -263,7 +379,7 @@ async fn write_session(
     session_id: &str,
     data: Value,
 ) -> BicerinResult<bool> {
-    Ok(bicerin_storage::room_keys::upsert_session(
+    bicerin_storage::room_keys::upsert_session(
         &state.pool,
         &BackupSessionRecord {
             user_id: user_id.to_string(),
@@ -275,7 +391,7 @@ async fn write_session(
         },
     )
     .await
-    .map_err(internal)?)
+    .map_err(internal)
 }
 
 pub async fn get_keys(
@@ -354,17 +470,12 @@ pub async fn delete_keys(
     State(state): State<AppState>,
     Query(query): Query<BackupVersionQuery>,
 ) -> BicerinResult<Json<Value>> {
+    let _guard = backup_write_lock().lock().await;
     let version = required_version(&state, &user.user_id, query.version.as_deref(), false).await?;
-    let deleted = bicerin_storage::room_keys::delete_sessions(
-        &state.pool,
-        &user.user_id,
-        &version,
-        None,
-        None,
-    )
-    .await
-    .map_err(internal)?;
-    backup_update_response(&state, &user.user_id, &version, deleted).await
+    bicerin_storage::room_keys::delete_sessions(&state.pool, &user.user_id, &version, None, None)
+        .await
+        .map_err(internal)?;
+    backup_update_response(&state, &user.user_id, &version).await
 }
 
 pub async fn delete_room_keys(
@@ -373,8 +484,9 @@ pub async fn delete_room_keys(
     Path(room_id): Path<String>,
     Query(query): Query<BackupVersionQuery>,
 ) -> BicerinResult<Json<Value>> {
+    let _guard = backup_write_lock().lock().await;
     let version = required_version(&state, &user.user_id, query.version.as_deref(), false).await?;
-    let deleted = bicerin_storage::room_keys::delete_sessions(
+    bicerin_storage::room_keys::delete_sessions(
         &state.pool,
         &user.user_id,
         &version,
@@ -383,7 +495,7 @@ pub async fn delete_room_keys(
     )
     .await
     .map_err(internal)?;
-    backup_update_response(&state, &user.user_id, &version, deleted).await
+    backup_update_response(&state, &user.user_id, &version).await
 }
 
 pub async fn delete_room_session(
@@ -392,8 +504,9 @@ pub async fn delete_room_session(
     Path((room_id, session_id)): Path<(String, String)>,
     Query(query): Query<BackupVersionQuery>,
 ) -> BicerinResult<Json<Value>> {
+    let _guard = backup_write_lock().lock().await;
     let version = required_version(&state, &user.user_id, query.version.as_deref(), false).await?;
-    let deleted = bicerin_storage::room_keys::delete_sessions(
+    bicerin_storage::room_keys::delete_sessions(
         &state.pool,
         &user.user_id,
         &version,
@@ -402,14 +515,13 @@ pub async fn delete_room_session(
     )
     .await
     .map_err(internal)?;
-    backup_update_response(&state, &user.user_id, &version, deleted).await
+    backup_update_response(&state, &user.user_id, &version).await
 }
 
 async fn backup_update_response(
     state: &AppState,
     user_id: &str,
     version: &str,
-    count: u64,
 ) -> BicerinResult<Json<Value>> {
     let sessions =
         bicerin_storage::room_keys::get_sessions(&state.pool, user_id, version, None, None)
@@ -433,7 +545,6 @@ async fn backup_update_response(
     let total_count = bicerin_storage::room_keys::count_sessions(&state.pool, user_id, version)
         .await
         .map_err(internal)?;
-    let _ = count;
     Ok(Json(
         json!({"count": total_count, "etag": etag_for_rooms(&rooms)}),
     ))
@@ -473,13 +584,27 @@ async fn version_info(state: &AppState, version: &BackupVersionRecord) -> Biceri
     )
 }
 
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), canonical_json(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
 fn etag_for_rooms(rooms: &HashMap<String, Value>) -> String {
-    let canonical = rooms
-        .iter()
-        .map(|(room_id, value)| (room_id, value))
-        .collect::<BTreeMap<_, _>>();
-    bicerin_types::auth::hash_access_token(&serde_json::to_string(&canonical).unwrap_or_default())
-        .to_string()
+    let canonical = rooms.iter().collect::<BTreeMap<_, _>>();
+    let value = canonical_json(&json!(canonical));
+    let serialized = serde_json::to_string(&value).unwrap_or_default();
+    bicerin_types::auth::hash_access_token(&serialized).to_string()
 }
 
 fn internal(error: impl std::fmt::Display) -> BicerinError {
@@ -488,7 +613,9 @@ fn internal(error: impl std::fmt::Display) -> BicerinError {
 
 #[cfg(test)]
 mod tests {
-    use super::{etag_for_rooms, validate_backup_version_update, validate_session_data};
+    use super::{
+        etag_for_rooms, validate_backup_version_update, validate_session_data, validate_session_id,
+    };
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -508,6 +635,26 @@ mod tests {
         assert!(validate_session_data(&json!({"first_message_index":-1,"forwarded_count":0,"is_verified":true,"session_data":{}})).is_err());
         assert!(validate_session_data(&json!({"first_message_index":1.5,"forwarded_count":0,"is_verified":true,"session_data":{}})).is_err());
         assert!(validate_session_data(&json!({"first_message_index":0,"forwarded_count":-1,"is_verified":true,"session_data":{}})).is_err());
+        assert!(validate_session_data(&json!({"first_message_index":0,"forwarded_count":0,"is_verified":true,"session_data":"not-an-object"})).is_err());
+    }
+
+    #[test]
+    fn room_key_backup_rejects_oversized_session_data() {
+        let data = json!({
+            "first_message_index": 0,
+            "forwarded_count": 0,
+            "is_verified": true,
+            "session_data": {"ciphertext": "a".repeat(300 * 1024)}
+        });
+        assert!(validate_session_data(&data).is_err());
+    }
+
+    #[test]
+    fn room_key_backup_validates_session_ids() {
+        assert!(validate_session_id("session_1").is_ok());
+        assert!(validate_session_id("").is_err());
+        assert!(validate_session_id("bad session").is_err());
+        assert!(validate_session_id(&"a".repeat(256)).is_err());
     }
 
     #[test]
@@ -523,7 +670,7 @@ mod tests {
     fn backup_etags_are_stable_for_identical_room_data_and_change_with_content() {
         let first = HashMap::from([(
             "!room:example.org".to_string(),
-            json!({"sessions":{"S":"a"}}),
+            json!({"sessions":{"S":"a", "T": {"z": 1, "a": 2}}}),
         )]);
         let same = first.clone();
         let changed = HashMap::from([(

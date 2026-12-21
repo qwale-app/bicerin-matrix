@@ -245,6 +245,13 @@ mod pg {
         record: &BackupSessionRecord,
     ) -> StorageResult<bool> {
         let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2 || ':' || $3 || ':' || $4, 0))")
+            .bind(&record.user_id)
+            .bind(&record.version)
+            .bind(&record.room_id)
+            .bind(&record.session_id)
+            .execute(&mut *tx)
+            .await?;
         let old: Option<serde_json::Value> = sqlx::query("SELECT data FROM room_key_backup_sessions WHERE user_id=$1 AND version=$2 AND room_id=$3 AND session_id=$4 FOR UPDATE")
             .bind(&record.user_id).bind(&record.version).bind(&record.room_id).bind(&record.session_id).fetch_optional(&mut *tx).await?.map(|row| row.try_get("data")).transpose()?;
         if old
@@ -286,11 +293,10 @@ mod pg {
 }
 
 mod mongo {
-    use super::{backup_key_is_better, BackupSessionRecord, BackupVersionRecord};
+    use super::{BackupSessionRecord, BackupVersionRecord};
     use crate::db::{StorageError, StorageResult};
     use futures::stream::TryStreamExt;
     use mongodb::bson::doc;
-    use mongodb::options::ReturnDocument;
     use mongodb::Database;
 
     fn versions(db: &Database) -> mongodb::Collection<BackupVersionRecord> {
@@ -345,6 +351,31 @@ mod mongo {
         user_id: &str,
         version: &str,
     ) -> StorageResult<bool> {
+        if let Ok(mut session) = db.client().start_session().await {
+            if session.start_transaction().await.is_ok() {
+                let deleted = match sessions(db)
+                    .delete_many(doc! {"user_id": user_id, "version": version})
+                    .session(&mut session)
+                    .await
+                {
+                    Ok(_) => match versions(db)
+                        .delete_one(doc! {"user_id": user_id, "version": version})
+                        .session(&mut session)
+                        .await
+                    {
+                        Ok(result) => Some(result.deleted_count > 0),
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
+                };
+                if let Some(deleted) = deleted {
+                    if session.commit_transaction().await.is_ok() {
+                        return Ok(deleted);
+                    }
+                }
+                let _ = session.abort_transaction().await;
+            }
+        }
         sessions(db)
             .delete_many(doc! {"user_id": user_id, "version": version})
             .await?;
@@ -366,17 +397,60 @@ mod mongo {
         record: &BackupSessionRecord,
     ) -> StorageResult<bool> {
         let filter = doc! {"user_id": &record.user_id, "version": &record.version, "room_id": &record.room_id, "session_id": &record.session_id};
-        if let Some(stored) = sessions(db).find_one(filter.clone()).await? {
-            if !backup_key_is_better(&stored.data, &record.data) {
-                return Ok(false);
-            }
-        }
-        sessions(db)
-            .find_one_and_replace(filter, record)
+        let candidate = mongodb::bson::to_bson(&record.data)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
+        let verified = record
+            .data
+            .get("is_verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let index = record
+            .data
+            .get("first_message_index")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(i64::MAX);
+        let forwards = record
+            .data
+            .get("forwarded_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(i64::MAX);
+        let stored_verified = doc! { "$ifNull": ["$data.is_verified", false] };
+        let stored_index = doc! { "$ifNull": ["$data.first_message_index", i64::MAX] };
+        let stored_forwards = doc! { "$ifNull": ["$data.forwarded_count", i64::MAX] };
+        let verified_better =
+            doc! { "$and": [ verified, { "$eq": [stored_verified.clone(), false] } ] };
+        let same_verified = doc! { "$eq": [stored_verified, verified] };
+        let index_better = doc! { "$lt": [index, stored_index.clone()] };
+        let forwards_better = doc! { "$lt": [forwards, stored_forwards] };
+        let better = doc! { "$or": [
+            verified_better,
+            doc! { "$and": [
+                same_verified,
+                doc! { "$or": [
+                    index_better,
+                    doc! { "$and": [
+                        doc! { "$eq": [index, stored_index] },
+                        forwards_better,
+                    ] },
+                ] },
+            ] },
+        ] };
+        let updated_at = mongodb::bson::DateTime::from_chrono(record.updated_at);
+        let result = sessions(db)
+            .update_one(
+                filter,
+                vec![doc! { "$set": {
+                    "user_id": &record.user_id,
+                    "version": &record.version,
+                    "room_id": &record.room_id,
+                    "session_id": &record.session_id,
+                    "data": { "$cond": [better.clone(), candidate, "$data"] },
+                    "updated_at": { "$cond": [better, updated_at, "$updated_at"] },
+                } }],
+            )
             .upsert(true)
-            .return_document(ReturnDocument::After)
             .await?;
-        Ok(true)
+        Ok(result.upserted_id.is_some() || result.modified_count > 0)
     }
 
     pub async fn get_sessions(

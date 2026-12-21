@@ -4,29 +4,60 @@ pub mod metrics;
 pub mod ratelimit;
 pub mod server_keys;
 pub mod state;
+pub mod uia;
 pub mod util;
 
 pub use state::AppState;
 
 use axum::{
-    routing::{get, post, put},
+    body::{Body, Bytes},
+    extract::State,
+    http::{header, HeaderName, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, on, post, put, MethodFilter},
     Router,
 };
+use std::time::Duration;
 use tower_http::{
-    cors::{Any, CorsLayer},
-    trace::TraceLayer,
+    compression::CompressionLayer,
+    cors::{AllowOrigin, CorsLayer},
+    trace::{DefaultOnResponse, TraceLayer},
 };
+use tracing::Level;
 
-/// Builds the Bicerin Matrix Client-Server API router.
-///
-/// This intentionally implements only the subset of the Client-Server API
-/// described as "Phase 1/2 essential" in designplan.txt; see
-/// BICERIN_MATRIX_API.md for the full endpoint compatibility matrix.
+/// Request correlation ID inserted into request extensions by the middleware.
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
 pub fn router(state: AppState) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+            Method::HEAD,
+        ])
+        .allow_headers([
+            header::ACCEPT,
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ORIGIN,
+            header::CACHE_CONTROL,
+            HeaderName::from_static("x-requested-with"),
+            HeaderName::from_static("x-request-id"),
+        ])
+        .expose_headers([
+            header::CONTENT_TYPE,
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::RETRY_AFTER,
+            HeaderName::from_static("x-request-id"),
+        ]);
 
     let client_routes = Router::new()
         .route("/versions", get(handlers::auth::get_versions))
@@ -42,8 +73,15 @@ pub fn router(state: AppState) -> Router {
             get(handlers::auth::register_available),
         )
         .route("/v3/account/whoami", get(handlers::auth::whoami))
-        .route("/v3/account/password", post(handlers::auth::change_password))
-        .route("/v3/account/deactivate", post(handlers::auth::deactivate_account))
+        .route(
+            "/v3/account/password",
+            post(handlers::auth::change_password),
+        )
+        .route(
+            "/v3/account/deactivate",
+            post(handlers::auth::deactivate_account),
+        )
+        .route("/v3/delete_devices", post(handlers::auth::delete_devices))
         .route("/v3/profile/:userId", get(handlers::auth::get_profile))
         .route(
             "/v3/profile/:userId/displayname",
@@ -61,9 +99,14 @@ pub fn router(state: AppState) -> Router {
                 .delete(handlers::auth::delete_device),
         )
         .route("/v3/createRoom", post(handlers::rooms::create_room))
+        .route("/v3/joined_rooms", get(handlers::rooms::get_joined_rooms))
         .route("/v3/join/:roomIdOrAlias", post(handlers::rooms::join_room))
         .route("/v3/rooms/:roomId/join", post(handlers::rooms::join_room))
         .route("/v3/rooms/:roomId/leave", post(handlers::rooms::leave_room))
+        .route(
+            "/v3/rooms/:roomId/forget",
+            post(handlers::rooms::forget_room),
+        )
         .route(
             "/v3/rooms/:roomId/invite",
             post(handlers::rooms::invite_user),
@@ -71,6 +114,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v3/rooms/:roomId/kick", post(handlers::rooms::kick_user))
         .route("/v3/rooms/:roomId/ban", post(handlers::rooms::ban_user))
         .route("/v3/rooms/:roomId/unban", post(handlers::rooms::unban_user))
+        .route(
+            "/v3/rooms/:roomId/event/:eventId",
+            get(handlers::rooms::get_room_event),
+        )
         .route(
             "/v3/rooms/:roomId/receipt/:receiptType/:eventId",
             post(handlers::ephemeral::send_receipt),
@@ -117,14 +164,31 @@ pub fn router(state: AppState) -> Router {
             get(handlers::rooms::get_joined_members),
         )
         .route("/v3/capabilities", get(handlers::auth::get_capabilities))
-        .route("/v1/media/config", get(handlers::media::media_config_authenticated))
+        .route(
+            "/v1/media/config",
+            get(handlers::media::media_config_authenticated),
+        )
         .route(
             "/v1/media/download/:serverName/:mediaId",
-            get(handlers::media::download_media_authenticated),
+            on(
+                MethodFilter::GET,
+                handlers::media::download_media_authenticated,
+            )
+            .on(
+                MethodFilter::HEAD,
+                handlers::media::download_media_authenticated,
+            ),
         )
         .route(
             "/v1/media/download/:serverName/:mediaId/:fileName",
-            get(handlers::media::download_media_authenticated_named),
+            on(
+                MethodFilter::GET,
+                handlers::media::download_media_authenticated_named,
+            )
+            .on(
+                MethodFilter::HEAD,
+                handlers::media::download_media_authenticated_named,
+            ),
         )
         .route(
             "/v1/media/thumbnail/:serverName/:mediaId",
@@ -157,8 +221,13 @@ pub fn router(state: AppState) -> Router {
             get(handlers::rooms::get_room_visibility).put(handlers::rooms::put_room_visibility),
         )
         .route("/v3/publicRooms", get(handlers::rooms::get_public_rooms))
+        .route("/v3/notifications", get(handlers::push::get_notifications))
+        .route("/v3/refresh", post(handlers::auth::refresh_token))
         .route("/v3/sync", get(handlers::sync::sync))
-        .route("/unstable/org.bicerin.ws", get(handlers::websocket::sync_socket))
+        .route(
+            "/unstable/org.bicerin.ws",
+            get(handlers::websocket::sync_socket),
+        )
         .route(
             "/v3/user/:userId/filter",
             post(handlers::filters::create_filter),
@@ -178,22 +247,28 @@ pub fn router(state: AppState) -> Router {
                 .put(handlers::client_data::put_room_account_data),
         )
         .route(
+            "/v3/user/:userId/rooms/:roomId/tags",
+            get(handlers::client_data::get_room_tags),
+        )
+        .route(
+            "/v3/user/:userId/rooms/:roomId/tags/:tag",
+            put(handlers::client_data::put_room_tag).delete(handlers::client_data::delete_room_tag),
+        )
+        .route(
             "/v3/sendToDevice/:eventType/:txnId",
             put(handlers::client_data::send_to_device),
         )
         .route("/v3/keys/upload", post(handlers::keys::upload_keys))
         .route("/v3/keys/query", post(handlers::keys::query_keys))
-        .route("/v3/keys/claim", post(handlers::keys::claim_keys));
-    let client_routes = client_routes
+        .route("/v3/keys/claim", post(handlers::keys::claim_keys))
         .route(
             "/v3/presence/:userId/status",
             get(handlers::presence::get_presence).put(handlers::presence::set_presence),
         )
-        .route(
-            "/v3/pushers",
-            get(handlers::push::list_pushers),
-        )
+        .route("/v3/pushers", get(handlers::push::list_pushers))
         .route("/v3/pushers/set", post(handlers::push::set_pusher))
+        // Spec uses no trailing slash; keep the old slash route as an alias.
+        .route("/v3/pushrules", get(handlers::push::get_push_rules))
         .route("/v3/pushrules/", get(handlers::push::get_push_rules))
         .route(
             "/v3/pushrules/global/:kind/:ruleId/enabled",
@@ -219,7 +294,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v3/keys/signatures/upload",
             post(handlers::keys::upload_signatures),
-        )
+        );
+
+    // Room-key backups can be large, so give this route group a 64 MiB body cap
+    // instead of the 2 MiB JSON default.
+    let key_backup_routes = Router::new()
         .route(
             "/v3/room_keys/version",
             get(handlers::key_backup::get_current_version)
@@ -248,21 +327,33 @@ pub fn router(state: AppState) -> Router {
             get(handlers::key_backup::get_room_session)
                 .put(handlers::key_backup::put_room_session)
                 .delete(handlers::key_backup::delete_room_session),
-        );
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024));
+
+    let client_routes = client_routes
+        .merge(key_backup_routes)
+        .layer(CompressionLayer::new());
 
     let media_routes = Router::new()
         .route("/v3/upload", post(handlers::media::upload_media))
         .route(
             "/v3/download/:serverName/:mediaId",
-            get(handlers::media::download_media),
+            on(MethodFilter::GET, handlers::media::download_media)
+                .on(MethodFilter::HEAD, handlers::media::download_media),
         )
         .route("/v3/config", get(handlers::media::media_config))
-        // axum's default 2 MiB body cap would otherwise override `max_upload_size`.
+        // The handler enforces max_upload_size while streaming; keep a matching
+        // body cap for any limited extractor on this router.
         .layer(axum::extract::DefaultBodyLimit::max(
             usize::try_from(state.max_upload_size).unwrap_or(usize::MAX),
         ));
 
-    Router::new()
+    let matrix_routes = Router::new()
+        .nest("/_matrix/client", client_routes)
+        .nest("/_matrix/media", media_routes)
+        .layer(cors);
+
+    let ops_routes = Router::new()
         .route(
             "/.well-known/matrix/client",
             get(handlers::auth::well_known_client),
@@ -279,7 +370,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/_bicerin/admin/rooms/:roomId",
-            axum::routing::delete(handlers::admin::delete_room),
+            delete(handlers::admin::delete_room),
         )
         .route(
             "/_bicerin/admin/register/nonce",
@@ -288,15 +379,143 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/_bicerin/admin/register",
             post(handlers::admin::shared_secret_register),
-        )
-        .nest("/_matrix/client", client_routes)
-        .nest("/_matrix/media", media_routes)
-        .layer(axum::middleware::from_fn_with_state(
+        );
+
+    Router::new()
+        .merge(matrix_routes)
+        .merge(ops_routes)
+        .layer(middleware::from_fn_with_state(
             state.clone(),
             ratelimit::rate_limit_middleware,
         ))
-        .layer(axum::middleware::from_fn(metrics::metrics_middleware))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(metrics::metrics_middleware))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(|request: &Request<Body>| {
+                    let request_id = request
+                        .extensions()
+                        .get::<RequestId>()
+                        .map(|id| id.0.as_str())
+                        .unwrap_or("-");
+                    tracing::info_span!(
+                        "http.request",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                        request_id = %request_id
+                    )
+                })
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_id_middleware,
+        ))
+        .layer(middleware::from_fn(normalize_errors))
+        .layer(middleware::from_fn(request_timeout_middleware))
         .with_state(state)
+}
+
+async fn request_id_middleware(
+    State(state): State<AppState>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    let configured = state.request_id_header.as_deref().unwrap_or("x-request-id");
+    let header_name = HeaderName::from_bytes(configured.as_bytes())
+        .unwrap_or_else(|_| HeaderName::from_static("x-request-id"));
+    let incoming = request
+        .headers()
+        .get(&header_name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .map(str::to_string);
+    let request_id = incoming.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    request
+        .extensions_mut()
+        .insert(RequestId(request_id.clone()));
+
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(header_name, value);
+    }
+    response
+}
+
+/// Converts framework-generated plain-text rejections (malformed JSON, body
+/// limits, unsupported media types) into Matrix JSON error bodies.
+async fn normalize_errors(request: Request<Body>, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"));
+    if is_json {
+        return response;
+    }
+
+    let (mut parts, body) = response.into_parts();
+    let _ = axum::body::to_bytes(body, 64 * 1024).await;
+    let (errcode, message) = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => ("M_TOO_LARGE", "Request body is too large"),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => ("M_NOT_JSON", "Request body must be JSON"),
+        StatusCode::UNPROCESSABLE_ENTITY => ("M_BAD_JSON", "Malformed JSON request body"),
+        _ => ("M_BAD_JSON", "Malformed request body"),
+    };
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "errcode": errcode,
+        "error": message,
+    }))
+    .unwrap_or_else(|_| b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"Bad request\"}".to_vec());
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&payload.len().to_string()) {
+        parts.headers.insert(header::CONTENT_LENGTH, value);
+    }
+    Response::from_parts(parts, Body::from(Bytes::from(payload)))
+}
+
+/// Applies a generous timeout to ordinary requests while leaving long-poll
+/// sync, WebSockets, uploads/downloads and room-key backups alone.
+async fn request_timeout_middleware(request: Request<Body>, next: Next) -> Response {
+    let path = request.uri().path();
+    let exempt = path.ends_with("/sync")
+        || path.contains("/ws")
+        || path.ends_with("/upload")
+        || path.contains("/download/")
+        || path.contains("/thumbnail/")
+        || path.contains("/room_keys/");
+    if exempt {
+        return next.run(request).await;
+    }
+    match tokio::time::timeout(Duration::from_secs(60), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            axum::Json(serde_json::json!({
+                "errcode": "M_UNKNOWN",
+                "error": "Request timed out",
+            })),
+        )
+            .into_response(),
+    }
 }

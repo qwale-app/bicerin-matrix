@@ -113,6 +113,51 @@ pub async fn insert_to_device_message(
     }
 }
 
+pub async fn delete_to_device_messages_for_device(
+    store: &Store,
+    user_id: &str,
+    device_id: &str,
+) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("DELETE FROM to_device_messages WHERE user_id=$1 AND device_id=$2")
+                .bind(user_id)
+                .bind(device_id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("to_device_messages")
+                .delete_many(mongodb::bson::doc! { "user_id": user_id, "device_id": device_id })
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+pub async fn delete_to_device_messages_for_user(store: &Store, user_id: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("DELETE FROM to_device_messages WHERE user_id=$1")
+                .bind(user_id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("to_device_messages")
+                .delete_many(mongodb::bson::doc! { "user_id": user_id })
+                .await?;
+            Ok(())
+        }
+    }
+}
+
 pub async fn get_pending_to_device_messages(
     store: &Store,
     user_id: &str,
@@ -181,7 +226,7 @@ mod pg {
         record: &AccountDataRecord,
     ) -> StorageResult<()> {
         sqlx::query(
-            "INSERT INTO account_data (user_id, room_id, event_type, content, stream_id, updated_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (user_id,room_id,event_type) DO UPDATE SET content=$4,stream_id=$5,updated_at=$6"
+            "INSERT INTO account_data (user_id, room_id, event_type, content, stream_id, updated_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (user_id,room_id,event_type) DO UPDATE SET content=$4,stream_id=$5,updated_at=$6 WHERE account_data.stream_id < EXCLUDED.stream_id"
         ).bind(&record.user_id).bind(&record.room_id).bind(&record.event_type).bind(&record.content).bind(record.stream_id).bind(record.updated_at).execute(pool).await?;
         Ok(())
     }
@@ -259,9 +304,26 @@ mod mongo {
         db: &Database,
         record: &AccountDataRecord,
     ) -> StorageResult<()> {
+        let content = mongodb::bson::to_bson(&record.content)
+            .map_err(|error| crate::db::StorageError::Internal(error.to_string()))?;
+        let updated_at = mongodb::bson::DateTime::from_chrono(record.updated_at);
+        let cond = doc! { "$lt": [ { "$ifNull": ["$stream_id", -1i64] }, record.stream_id ] };
         db.collection::<AccountDataRecord>("account_data")
-            .replace_one(doc! {"user_id": &record.user_id, "room_id": &record.room_id, "event_type": &record.event_type}, record)
-            .upsert(true).await?;
+            .update_one(
+                doc! {"user_id": &record.user_id, "room_id": &record.room_id, "event_type": &record.event_type},
+                vec![
+                    doc! { "$set": {
+                        "user_id": &record.user_id,
+                        "room_id": &record.room_id,
+                        "event_type": &record.event_type,
+                        "content": { "$cond": [cond.clone(), content, "$content"] },
+                        "stream_id": { "$cond": [cond.clone(), record.stream_id, { "$ifNull": ["$stream_id", 0i64] }] },
+                        "updated_at": { "$cond": [cond, updated_at, "$updated_at"] },
+                    } },
+                ],
+            )
+            .upsert(true)
+            .await?;
         Ok(())
     }
 

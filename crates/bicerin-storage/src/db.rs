@@ -25,3 +25,12 @@ pub fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
 pub fn is_pg_unique_violation(err: &sqlx::Error) -> bool {
     matches!(err, sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505"))
 }
+
+/// True when a MongoDB server rejected multi-document transactions because it
+/// is a standalone deployment rather than a replica set or mongos.
+pub fn is_mongo_transaction_unsupported(err: &mongodb::error::Error) -> bool {
+    let message = err.to_string();
+    message.contains("Transaction numbers are only allowed")
+        || message.contains("transactions are not supported")
+        || message.contains("Transaction is not supported")
+}

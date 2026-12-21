@@ -66,7 +66,7 @@ mod pg {
         stream_id: i64,
     ) -> StorageResult<()> {
         sqlx::query(
-            "INSERT INTO user_room_cursors (user_id, room_id, last_stream_id) VALUES ($1, $2, $3) ON CONFLICT (user_id, room_id) DO UPDATE SET last_stream_id = $3"
+            "INSERT INTO user_room_cursors (user_id, room_id, last_stream_id) VALUES ($1, $2, $3) ON CONFLICT (user_id, room_id) DO UPDATE SET last_stream_id = GREATEST(user_room_cursors.last_stream_id, EXCLUDED.last_stream_id)"
         )
         .bind(user_id)
         .bind(room_id)
@@ -138,7 +138,10 @@ mod mongo {
         cursors(db)
             .find_one_and_update(
                 doc! { "user_id": user_id, "room_id": room_id },
-                doc! { "$set": { "last_stream_id": stream_id } },
+                doc! {
+                    "$max": { "last_stream_id": stream_id },
+                    "$setOnInsert": { "user_id": user_id, "room_id": room_id },
+                },
             )
             .upsert(true)
             .return_document(ReturnDocument::After)

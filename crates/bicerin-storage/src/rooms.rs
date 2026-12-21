@@ -77,14 +77,17 @@ pub async fn get_room(store: &Store, room_id: &str) -> StorageResult<RoomRecord>
 pub async fn mark_room_encrypted(store: &Store, room_id: &str) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => {
-            sqlx::query("UPDATE rooms SET is_encrypted=TRUE WHERE room_id=$1")
+            let result = sqlx::query("UPDATE rooms SET is_encrypted=TRUE WHERE room_id=$1")
                 .bind(room_id)
                 .execute(pool)
                 .await?;
+            if result.rows_affected() == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
         Store::Mongo(backend) => {
-            backend
+            let result = backend
                 .database
                 .collection::<RoomRecord>("rooms")
                 .update_one(
@@ -92,6 +95,9 @@ pub async fn mark_room_encrypted(store: &Store, room_id: &str) -> StorageResult<
                     mongodb::bson::doc! { "$set": { "is_encrypted": true } },
                 )
                 .await?;
+            if result.matched_count == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
     }
@@ -151,8 +157,12 @@ pub async fn get_joined_member_user_ids(
         return Ok(vec![]);
     }
     match store {
-        Store::Postgres(pool) => pg::get_joined_member_user_ids(pool, room_ids, excluded_user_id).await,
-        Store::Mongo(backend) => mongo::get_joined_member_user_ids(&backend.database, room_ids, excluded_user_id).await,
+        Store::Postgres(pool) => {
+            pg::get_joined_member_user_ids(pool, room_ids, excluded_user_id).await
+        }
+        Store::Mongo(backend) => {
+            mongo::get_joined_member_user_ids(&backend.database, room_ids, excluded_user_id).await
+        }
     }
 }
 
@@ -160,6 +170,79 @@ pub async fn get_joined_rooms(store: &Store, user_id: &str) -> StorageResult<Vec
     match store {
         Store::Postgres(pool) => pg::get_joined_rooms(pool, user_id).await,
         Store::Mongo(backend) => mongo::get_joined_rooms(&backend.database, user_id).await,
+    }
+}
+
+/// True when both users are joined to at least one common room.
+pub async fn users_share_room(store: &Store, user_a: &str, user_b: &str) -> StorageResult<bool> {
+    if user_a == user_b {
+        return Ok(true);
+    }
+    match store {
+        Store::Postgres(pool) => {
+            let (exists,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM room_members a JOIN room_members b ON a.room_id = b.room_id WHERE a.user_id=$1 AND b.user_id=$2 AND a.membership='join' AND b.membership='join')",
+            )
+            .bind(user_a)
+            .bind(user_b)
+            .fetch_one(pool)
+            .await?;
+            Ok(exists)
+        }
+        Store::Mongo(backend) => {
+            use futures::stream::TryStreamExt;
+            let members = backend
+                .database
+                .collection::<mongodb::bson::Document>("room_members");
+            let room_ids: Vec<mongodb::bson::Bson> = members
+                .find(mongodb::bson::doc! { "user_id": user_a, "membership": "join" })
+                .projection(mongodb::bson::doc! { "room_id": 1 })
+                .await?
+                .try_collect::<Vec<mongodb::bson::Document>>()
+                .await?
+                .into_iter()
+                .filter_map(|doc| doc.get("room_id").cloned())
+                .collect();
+            if room_ids.is_empty() {
+                return Ok(false);
+            }
+            Ok(members
+                .find_one(mongodb::bson::doc! {
+                    "user_id": user_b,
+                    "membership": "join",
+                    "room_id": { "$in": room_ids },
+                })
+                .await?
+                .is_some())
+        }
+    }
+}
+
+/// Removes a user's membership row for a left or banned room (`/forget`).
+pub async fn delete_room_member(store: &Store, room_id: &str, user_id: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            let result = sqlx::query("DELETE FROM room_members WHERE room_id=$1 AND user_id=$2")
+                .bind(room_id)
+                .bind(user_id)
+                .execute(pool)
+                .await?;
+            if result.rows_affected() == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            let result = backend
+                .database
+                .collection::<mongodb::bson::Document>("room_members")
+                .delete_one(mongodb::bson::doc! { "room_id": room_id, "user_id": user_id })
+                .await?;
+            if result.deleted_count == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -256,15 +339,18 @@ pub async fn set_room_visibility(
 ) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => {
-            sqlx::query("UPDATE rooms SET visibility=$2 WHERE room_id=$1")
+            let result = sqlx::query("UPDATE rooms SET visibility=$2 WHERE room_id=$1")
                 .bind(room_id)
                 .bind(visibility)
                 .execute(pool)
                 .await?;
+            if result.rows_affected() == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
         Store::Mongo(backend) => {
-            backend
+            let result = backend
                 .database
                 .collection::<RoomRecord>("rooms")
                 .update_one(
@@ -272,6 +358,9 @@ pub async fn set_room_visibility(
                     mongodb::bson::doc! { "$set": { "visibility": visibility } },
                 )
                 .await?;
+            if result.matched_count == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
     }
@@ -284,15 +373,18 @@ pub async fn set_room_canonical_alias(
 ) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => {
-            sqlx::query("UPDATE rooms SET canonical_alias=$2 WHERE room_id=$1")
+            let result = sqlx::query("UPDATE rooms SET canonical_alias=$2 WHERE room_id=$1")
                 .bind(room_id)
                 .bind(alias)
                 .execute(pool)
                 .await?;
+            if result.rows_affected() == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
         Store::Mongo(backend) => {
-            backend
+            let result = backend
                 .database
                 .collection::<RoomRecord>("rooms")
                 .update_one(
@@ -300,6 +392,9 @@ pub async fn set_room_canonical_alias(
                     mongodb::bson::doc! { "$set": { "canonical_alias": alias } },
                 )
                 .await?;
+            if result.matched_count == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
     }
@@ -309,6 +404,23 @@ pub async fn list_public_rooms(store: &Store, limit: i64) -> StorageResult<Vec<R
     match store {
         Store::Postgres(pool) => pg::list_public_rooms(pool, limit).await,
         Store::Mongo(backend) => mongo::list_public_rooms(&backend.database, limit).await,
+    }
+}
+
+pub async fn count_public_rooms(store: &Store) -> StorageResult<u64> {
+    match store {
+        Store::Postgres(pool) => {
+            let (count,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM rooms WHERE visibility = 'public'")
+                    .fetch_one(pool)
+                    .await?;
+            Ok(count.max(0) as u64)
+        }
+        Store::Mongo(backend) => Ok(backend
+            .database
+            .collection::<RoomRecord>("rooms")
+            .count_documents(mongodb::bson::doc! { "visibility": "public" })
+            .await?),
     }
 }
 
@@ -363,24 +475,23 @@ mod pg {
         .ok_or(StorageError::NotFound)
     }
 
-    pub async fn create_alias(
-        pool: &sqlx::PgPool,
-        record: &RoomAliasRecord,
-    ) -> StorageResult<()> {
-        sqlx::query("INSERT INTO room_aliases(alias,room_id,creator,created_at) VALUES($1,$2,$3,$4)")
-            .bind(&record.alias)
-            .bind(&record.room_id)
-            .bind(&record.creator)
-            .bind(record.created_at)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                if is_pg_unique_violation(&e) {
-                    StorageError::Conflict("alias already in use".to_string())
-                } else {
-                    e.into()
-                }
-            })?;
+    pub async fn create_alias(pool: &sqlx::PgPool, record: &RoomAliasRecord) -> StorageResult<()> {
+        sqlx::query(
+            "INSERT INTO room_aliases(alias,room_id,creator,created_at) VALUES($1,$2,$3,$4)",
+        )
+        .bind(&record.alias)
+        .bind(&record.room_id)
+        .bind(&record.creator)
+        .bind(record.created_at)
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            if is_pg_unique_violation(&e) {
+                StorageError::Conflict("alias already in use".to_string())
+            } else {
+                e.into()
+            }
+        })?;
         Ok(())
     }
 
@@ -416,7 +527,10 @@ mod pg {
         Ok(rows.into_iter().map(|(alias,)| alias).collect())
     }
 
-    pub async fn list_public_rooms(pool: &sqlx::PgPool, limit: i64) -> StorageResult<Vec<RoomRecord>> {
+    pub async fn list_public_rooms(
+        pool: &sqlx::PgPool,
+        limit: i64,
+    ) -> StorageResult<Vec<RoomRecord>> {
         Ok(sqlx::query_as::<_, RoomRecord>(
             "SELECT room_id, creator, room_version, is_encrypted, is_direct, name, topic, canonical_alias, visibility, creation_ts, created_at FROM rooms WHERE visibility = 'public' ORDER BY creation_ts DESC LIMIT $1"
         )
@@ -432,7 +546,8 @@ mod pg {
         sqlx::query(
             "INSERT INTO room_members (room_id, user_id, membership, display_name, avatar_url, sender, event_id, stream_id, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-             ON CONFLICT (room_id, user_id) DO UPDATE SET membership = $3, display_name = $4, avatar_url = $5, sender = $6, event_id = $7, stream_id = $8, updated_at = $9"
+             ON CONFLICT (room_id, user_id) DO UPDATE SET membership = EXCLUDED.membership, display_name = EXCLUDED.display_name, avatar_url = EXCLUDED.avatar_url, sender = EXCLUDED.sender, event_id = EXCLUDED.event_id, stream_id = EXCLUDED.stream_id, updated_at = EXCLUDED.updated_at \
+             WHERE room_members.stream_id < EXCLUDED.stream_id"
         )
         .bind(&member.room_id)
         .bind(&member.user_id)
@@ -550,7 +665,8 @@ mod pg {
         sqlx::query(
             "INSERT INTO room_state (room_id, event_type, state_key, event_id, content, sender, stream_id, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             ON CONFLICT (room_id, event_type, state_key) DO UPDATE SET event_id = $4, content = $5, sender = $6, stream_id = $7, updated_at = $8"
+             ON CONFLICT (room_id, event_type, state_key) DO UPDATE SET event_id = EXCLUDED.event_id, content = EXCLUDED.content, sender = EXCLUDED.sender, stream_id = EXCLUDED.stream_id, updated_at = EXCLUDED.updated_at \
+             WHERE room_state.stream_id < EXCLUDED.stream_id"
         )
         .bind(&state.room_id)
         .bind(&state.event_type)
@@ -601,7 +717,6 @@ mod mongo {
     use crate::db::{is_duplicate_key_error, StorageError, StorageResult};
     use futures::stream::TryStreamExt;
     use mongodb::bson::doc;
-    use mongodb::options::ReturnDocument;
     use mongodb::Database;
 
     fn rooms(db: &Database) -> mongodb::Collection<RoomRecord> {
@@ -620,7 +735,9 @@ mod mongo {
     pub async fn create_room(db: &Database, room: &RoomRecord) -> StorageResult<()> {
         match rooms(db).insert_one(room).await {
             Ok(_) => Ok(()),
-            Err(e) if is_duplicate_key_error(&e) => Ok(()),
+            Err(e) if is_duplicate_key_error(&e) => {
+                Err(StorageError::Conflict("room already exists".to_string()))
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -633,10 +750,34 @@ mod mongo {
     }
 
     pub async fn upsert_room_member(db: &Database, member: &RoomMemberRecord) -> StorageResult<()> {
+        let source = mongodb::bson::to_document(member)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
+        let cond = doc! { "$lt": [ { "$ifNull": ["$stream_id", -1i64] }, member.stream_id ] };
+        let mut set = mongodb::bson::Document::new();
+        for field in [
+            "room_id",
+            "user_id",
+            "membership",
+            "display_name",
+            "avatar_url",
+            "sender",
+            "event_id",
+            "stream_id",
+            "updated_at",
+        ] {
+            let value = source
+                .get(field)
+                .cloned()
+                .unwrap_or(mongodb::bson::Bson::Null);
+            set.insert(
+                field,
+                doc! { "$cond": [cond.clone(), value, format!("${field}")] },
+            );
+        }
         room_members(db)
-            .find_one_and_replace(
+            .update_one(
                 doc! { "room_id": &member.room_id, "user_id": &member.user_id },
-                member,
+                vec![doc! { "$set": set }],
             )
             .upsert(true)
             .await?;
@@ -684,7 +825,10 @@ mod mongo {
                 doc! { "room_id": { "$in": room_ids }, "membership": "join", "user_id": { "$ne": excluded_user_id } },
             )
             .await?;
-        Ok(values.into_iter().filter_map(|value| value.as_str().map(str::to_owned)).collect())
+        Ok(values
+            .into_iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect())
     }
 
     pub async fn get_joined_rooms(db: &Database, user_id: &str) -> StorageResult<Vec<String>> {
@@ -710,13 +854,35 @@ mod mongo {
     }
 
     pub async fn upsert_room_state(db: &Database, state: &RoomStateRecord) -> StorageResult<()> {
+        let source = mongodb::bson::to_document(state)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
+        let cond = doc! { "$lt": [ { "$ifNull": ["$stream_id", -1i64] }, state.stream_id ] };
+        let mut set = mongodb::bson::Document::new();
+        for field in [
+            "room_id",
+            "event_type",
+            "state_key",
+            "event_id",
+            "content",
+            "sender",
+            "stream_id",
+            "updated_at",
+        ] {
+            let value = source
+                .get(field)
+                .cloned()
+                .unwrap_or(mongodb::bson::Bson::Null);
+            set.insert(
+                field,
+                doc! { "$cond": [cond.clone(), value, format!("${field}")] },
+            );
+        }
         room_state(db)
-            .find_one_and_replace(
+            .update_one(
                 doc! { "room_id": &state.room_id, "event_type": &state.event_type, "state_key": &state.state_key },
-                state,
+                vec![doc! { "$set": set }],
             )
             .upsert(true)
-            .return_document(ReturnDocument::After)
             .await?;
         Ok(())
     }

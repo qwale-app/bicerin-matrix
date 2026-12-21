@@ -23,6 +23,15 @@ pub struct AccessTokenRecord {
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct RefreshTokenRecord {
+    pub token_hash: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub device_id: String,
     pub user_id: String,
@@ -79,6 +88,98 @@ pub async fn delete_access_token(store: &Store, token_hash: &str) -> StorageResu
     }
 }
 
+pub async fn create_refresh_token(store: &Store, token: &RefreshTokenRecord) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO refresh_tokens (token_hash, user_id, device_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&token.token_hash)
+            .bind(&token.user_id)
+            .bind(&token.device_id)
+            .bind(token.created_at)
+            .bind(token.expires_at)
+            .execute(pool)
+            .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<RefreshTokenRecord>("refresh_tokens")
+                .insert_one(token)
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Atomically removes and returns a refresh token so each token can be used
+/// only once (rotation).
+pub async fn consume_refresh_token(
+    store: &Store,
+    token_hash: &str,
+) -> StorageResult<Option<RefreshTokenRecord>> {
+    match store {
+        Store::Postgres(pool) => Ok(sqlx::query_as::<_, RefreshTokenRecord>(
+            "DELETE FROM refresh_tokens WHERE token_hash = $1 RETURNING token_hash, user_id, device_id, created_at, expires_at",
+        )
+        .bind(token_hash)
+        .fetch_optional(pool)
+        .await?),
+        Store::Mongo(backend) => Ok(backend
+            .database
+            .collection::<RefreshTokenRecord>("refresh_tokens")
+            .find_one_and_delete(mongodb::bson::doc! { "token_hash": token_hash })
+            .await?),
+    }
+}
+
+pub async fn delete_refresh_tokens_for_device(
+    store: &Store,
+    user_id: &str,
+    device_id: &str,
+) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1 AND device_id = $2")
+                .bind(user_id)
+                .bind(device_id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("refresh_tokens")
+                .delete_many(mongodb::bson::doc! { "user_id": user_id, "device_id": device_id })
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+pub async fn delete_refresh_tokens_for_user(store: &Store, user_id: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1")
+                .bind(user_id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("refresh_tokens")
+                .delete_many(mongodb::bson::doc! { "user_id": user_id })
+                .await?;
+            Ok(())
+        }
+    }
+}
+
 pub async fn create_device(store: &Store, device: &DeviceRecord) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => pg::create_device(pool, device).await,
@@ -108,6 +209,26 @@ pub async fn delete_device(store: &Store, user_id: &str, device_id: &str) -> Sto
     match store {
         Store::Postgres(pool) => pg::delete_device(pool, user_id, device_id).await,
         Store::Mongo(backend) => mongo::delete_device(&backend.database, user_id, device_id).await,
+    }
+}
+
+pub async fn delete_all_devices(store: &Store, user_id: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("DELETE FROM devices WHERE user_id = $1")
+                .bind(user_id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("devices")
+                .delete_many(mongodb::bson::doc! { "user_id": user_id })
+                .await?;
+            Ok(())
+        }
     }
 }
 
@@ -141,18 +262,25 @@ pub async fn update_display_name(
     }
 }
 
-pub async fn update_password_hash(store: &Store, user_id: &str, password_hash: &str) -> StorageResult<()> {
+pub async fn update_password_hash(
+    store: &Store,
+    user_id: &str,
+    password_hash: &str,
+) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => {
-            sqlx::query("UPDATE users SET password_hash = $2 WHERE user_id = $1")
+            let result = sqlx::query("UPDATE users SET password_hash = $2 WHERE user_id = $1")
                 .bind(user_id)
                 .bind(password_hash)
                 .execute(pool)
                 .await?;
+            if result.rows_affected() == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
         Store::Mongo(backend) => {
-            backend
+            let result = backend
                 .database
                 .collection::<mongodb::bson::Document>("users")
                 .update_one(
@@ -160,6 +288,9 @@ pub async fn update_password_hash(store: &Store, user_id: &str, password_hash: &
                     mongodb::bson::doc! { "$set": { "password_hash": password_hash } },
                 )
                 .await?;
+            if result.matched_count == 0 {
+                return Err(crate::db::StorageError::NotFound);
+            }
             Ok(())
         }
     }
@@ -216,6 +347,17 @@ pub async fn list_users(store: &Store, limit: i64) -> StorageResult<Vec<UserReco
     }
 }
 
+pub async fn list_users_page(
+    store: &Store,
+    limit: i64,
+    offset: i64,
+) -> StorageResult<Vec<UserRecord>> {
+    match store {
+        Store::Postgres(pool) => pg::list_users_page(pool, limit, offset).await,
+        Store::Mongo(backend) => mongo::list_users_page(&backend.database, limit, offset).await,
+    }
+}
+
 pub async fn set_user_deactivated(
     store: &Store,
     user_id: &str,
@@ -249,16 +391,33 @@ mod pg {
         .await?)
     }
 
+    pub async fn list_users_page(
+        pool: &sqlx::PgPool,
+        limit: i64,
+        offset: i64,
+    ) -> StorageResult<Vec<UserRecord>> {
+        Ok(sqlx::query_as::<_, UserRecord>(
+            "SELECT user_id, localpart, password_hash, display_name, avatar_url, is_guest, is_deactivated, created_at FROM users ORDER BY created_at DESC, user_id ASC LIMIT $1 OFFSET $2"
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?)
+    }
+
     pub async fn set_user_deactivated(
         pool: &sqlx::PgPool,
         user_id: &str,
         deactivated: bool,
     ) -> StorageResult<()> {
-        sqlx::query("UPDATE users SET is_deactivated=$2 WHERE user_id=$1")
+        let result = sqlx::query("UPDATE users SET is_deactivated=$2 WHERE user_id=$1")
             .bind(user_id)
             .bind(deactivated)
             .execute(pool)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -325,10 +484,13 @@ mod pg {
     }
 
     pub async fn delete_access_token(pool: &sqlx::PgPool, token_hash: &str) -> StorageResult<()> {
-        sqlx::query("DELETE FROM access_tokens WHERE token_hash = $1")
+        let result = sqlx::query("DELETE FROM access_tokens WHERE token_hash = $1")
             .bind(token_hash)
             .execute(pool)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -380,11 +542,14 @@ mod pg {
         user_id: &str,
         device_id: &str,
     ) -> StorageResult<()> {
-        sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
+        let result = sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
             .bind(user_id)
             .bind(device_id)
             .execute(pool)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -394,12 +559,17 @@ mod pg {
         device_id: &str,
         display_name: &str,
     ) -> StorageResult<()> {
-        sqlx::query("UPDATE devices SET display_name = $3 WHERE user_id = $1 AND device_id = $2")
-            .bind(user_id)
-            .bind(device_id)
-            .bind(display_name)
-            .execute(pool)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE devices SET display_name = $3 WHERE user_id = $1 AND device_id = $2",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(display_name)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -408,11 +578,14 @@ mod pg {
         user_id: &str,
         display_name: Option<&str>,
     ) -> StorageResult<()> {
-        sqlx::query("UPDATE users SET display_name = $2 WHERE user_id = $1")
+        let result = sqlx::query("UPDATE users SET display_name = $2 WHERE user_id = $1")
             .bind(user_id)
             .bind(display_name)
             .execute(pool)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -421,11 +594,14 @@ mod pg {
         user_id: &str,
         avatar_url: Option<&str>,
     ) -> StorageResult<()> {
-        sqlx::query("UPDATE users SET avatar_url = $2 WHERE user_id = $1")
+        let result = sqlx::query("UPDATE users SET avatar_url = $2 WHERE user_id = $1")
             .bind(user_id)
             .bind(avatar_url)
             .execute(pool)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -506,9 +682,12 @@ mod mongo {
     }
 
     pub async fn delete_access_token(db: &Database, token_hash: &str) -> StorageResult<()> {
-        access_tokens(db)
+        let result = access_tokens(db)
             .delete_one(doc! { "token_hash": token_hash })
             .await?;
+        if result.deleted_count == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -541,9 +720,12 @@ mod mongo {
     }
 
     pub async fn delete_device(db: &Database, user_id: &str, device_id: &str) -> StorageResult<()> {
-        devices(db)
+        let result = devices(db)
             .delete_one(doc! { "user_id": user_id, "device_id": device_id })
             .await?;
+        if result.deleted_count == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -553,12 +735,15 @@ mod mongo {
         device_id: &str,
         display_name: &str,
     ) -> StorageResult<()> {
-        devices(db)
+        let result = devices(db)
             .update_one(
                 doc! { "user_id": user_id, "device_id": device_id },
                 doc! { "$set": { "display_name": display_name } },
             )
             .await?;
+        if result.matched_count == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -567,12 +752,15 @@ mod mongo {
         user_id: &str,
         display_name: Option<&str>,
     ) -> StorageResult<()> {
-        users(db)
+        let result = users(db)
             .update_one(
                 doc! { "user_id": user_id },
                 doc! { "$set": { "display_name": display_name } },
             )
             .await?;
+        if result.matched_count == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -581,12 +769,15 @@ mod mongo {
         user_id: &str,
         avatar_url: Option<&str>,
     ) -> StorageResult<()> {
-        users(db)
+        let result = users(db)
             .update_one(
                 doc! { "user_id": user_id },
                 doc! { "$set": { "avatar_url": avatar_url } },
             )
             .await?;
+        if result.matched_count == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 
@@ -622,17 +813,35 @@ mod mongo {
         Ok(cursor.try_collect().await?)
     }
 
+    pub async fn list_users_page(
+        db: &Database,
+        limit: i64,
+        offset: i64,
+    ) -> StorageResult<Vec<UserRecord>> {
+        use futures::stream::TryStreamExt;
+        let cursor = users(db)
+            .find(doc! {})
+            .sort(doc! { "created_at": -1, "user_id": 1 })
+            .skip(offset.max(0) as u64)
+            .limit(limit.max(0))
+            .await?;
+        Ok(cursor.try_collect().await?)
+    }
+
     pub async fn set_user_deactivated(
         db: &Database,
         user_id: &str,
         deactivated: bool,
     ) -> StorageResult<()> {
-        users(db)
+        let result = users(db)
             .update_one(
                 doc! { "user_id": user_id },
                 doc! { "$set": { "is_deactivated": deactivated } },
             )
             .await?;
+        if result.matched_count == 0 {
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 }

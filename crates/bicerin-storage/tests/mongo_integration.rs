@@ -25,7 +25,10 @@ async fn mongo_backend_round_trips_users_rooms_and_aliases() {
     let store = Store::connect_mongo(&mongo_uri(), &database_name)
         .await
         .expect("connect to MongoDB");
-    store.init_schema().await.expect("initialize schema/indexes");
+    store
+        .init_schema()
+        .await
+        .expect("initialize schema/indexes");
 
     let user = users::UserRecord {
         user_id: "@alice:test.local".to_string(),
@@ -37,7 +40,9 @@ async fn mongo_backend_round_trips_users_rooms_and_aliases() {
         is_deactivated: false,
         created_at: chrono::Utc::now(),
     };
-    users::create_user(&store, &user).await.expect("create user");
+    users::create_user(&store, &user)
+        .await
+        .expect("create user");
     let fetched = users::get_user(&store, &user.user_id)
         .await
         .expect("fetch user");
@@ -57,7 +62,9 @@ async fn mongo_backend_round_trips_users_rooms_and_aliases() {
         creation_ts: chrono::Utc::now().timestamp_millis(),
         created_at: chrono::Utc::now(),
     };
-    rooms::create_room(&store, &room).await.expect("create room");
+    rooms::create_room(&store, &room)
+        .await
+        .expect("create room");
 
     rooms::create_alias(&store, "#test:test.local", &room.room_id, &user.user_id)
         .await
@@ -75,4 +82,8 @@ async fn mongo_backend_round_trips_users_rooms_and_aliases() {
         .expect("list public rooms");
     assert!(public_rooms.iter().any(|r| r.room_id == room.room_id));
     assert_eq!(rooms::count_rooms(&store).await.expect("count rooms"), 1);
+
+    if let Some(database) = store.as_mongo() {
+        database.drop().await.expect("drop per-run test database");
+    }
 }

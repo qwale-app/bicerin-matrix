@@ -12,20 +12,23 @@ pub struct RoomActivity {
     pub created_ts: i64,
     /// Users who are joined or invited.
     pub members: Vec<String>,
-    /// Timestamp of the newest non-state event (message, reaction, ...), if the room has any.
+    /// Timestamp of the newest event, state change, or membership update.
     pub last_message_ts: Option<i64>,
 }
 
-/// Rooms created before `created_before_ts` (ms), with their members and latest message time.
-pub async fn room_activity(store: &Store, created_before_ts: i64) -> StorageResult<Vec<RoomActivity>> {
+/// Rooms created before `created_before_ts` (ms), with their members and latest activity time.
+pub async fn room_activity(
+    store: &Store,
+    created_before_ts: i64,
+) -> StorageResult<Vec<RoomActivity>> {
     match store {
         Store::Postgres(pool) => pg::room_activity(pool, created_before_ts).await,
         Store::Mongo(backend) => mongo::room_activity(&backend.database, created_before_ts).await,
     }
 }
 
-/// Deletes rooms and everything keyed by them (events, state, members, receipts, aliases, ...). Returns how
-/// many rooms were removed.
+/// Deletes rooms and everything keyed by them (events, state, members, receipts, aliases,
+/// room account data, backup sessions, ...). Returns how many rooms were removed.
 pub async fn delete_rooms(store: &Store, room_ids: &[String]) -> StorageResult<u64> {
     let mut removed = 0;
     for chunk in room_ids.chunks(300) {
@@ -46,7 +49,7 @@ pub async fn delete_orphaned_room_records(store: &Store) -> StorageResult<u64> {
 }
 
 /// Tables/collections that hold per-room data and are keyed by `room_id`. `rooms` itself goes last.
-const ROOM_KEYED: [&str; 8] = [
+const ROOM_KEYED: [&str; 10] = [
     "event_relations",
     "events",
     "room_state",
@@ -54,6 +57,8 @@ const ROOM_KEYED: [&str; 8] = [
     "room_receipts",
     "room_aliases",
     "user_room_cursors",
+    "account_data",
+    "room_key_backup_sessions",
     "rooms",
 ];
 
@@ -62,7 +67,10 @@ mod pg {
     use crate::db::StorageResult;
     use std::collections::HashMap;
 
-    pub async fn room_activity(pool: &sqlx::PgPool, created_before_ts: i64) -> StorageResult<Vec<RoomActivity>> {
+    pub async fn room_activity(
+        pool: &sqlx::PgPool,
+        created_before_ts: i64,
+    ) -> StorageResult<Vec<RoomActivity>> {
         let rooms: Vec<(String, i64)> =
             sqlx::query_as("SELECT room_id, creation_ts FROM rooms WHERE creation_ts < $1")
                 .bind(created_before_ts)
@@ -73,32 +81,43 @@ mod pg {
             .map(|(room_id, created_ts)| {
                 (
                     room_id.clone(),
-                    RoomActivity { room_id, created_ts, members: vec![], last_message_ts: None },
+                    RoomActivity {
+                        room_id,
+                        created_ts,
+                        members: vec![],
+                        last_message_ts: None,
+                    },
                 )
             })
             .collect();
         let ids: Vec<String> = out.keys().cloned().collect();
         for chunk in ids.chunks(1000) {
-            let members: Vec<(String, String)> = sqlx::query_as(
-                "SELECT room_id, user_id FROM room_members WHERE membership IN ('join','invite') AND room_id = ANY($1)",
+            let members: Vec<(String, String, i64)> = sqlx::query_as(
+                "SELECT room_id, user_id, (EXTRACT(EPOCH FROM updated_at) * 1000)::bigint \
+                 FROM room_members WHERE membership IN ('join','invite') AND room_id = ANY($1)",
             )
             .bind(chunk)
             .fetch_all(pool)
             .await?;
-            for (room_id, user_id) in members {
+            for (room_id, user_id, updated_ms) in members {
                 if let Some(room) = out.get_mut(&room_id) {
                     room.members.push(user_id);
+                    room.last_message_ts = Some(
+                        room.last_message_ts
+                            .map_or(updated_ms, |current| current.max(updated_ms)),
+                    );
                 }
             }
             let last: Vec<(String, Option<i64>)> = sqlx::query_as(
-                "SELECT room_id, MAX(origin_server_ts) FROM events WHERE state_key IS NULL AND room_id = ANY($1) GROUP BY room_id",
+                "SELECT room_id, MAX(origin_server_ts) FROM events WHERE room_id = ANY($1) GROUP BY room_id",
             )
             .bind(chunk)
             .fetch_all(pool)
             .await?;
             for (room_id, ts) in last {
-                if let Some(room) = out.get_mut(&room_id) {
-                    room.last_message_ts = ts;
+                if let (Some(room), Some(ts)) = (out.get_mut(&room_id), ts) {
+                    room.last_message_ts =
+                        Some(room.last_message_ts.map_or(ts, |current| current.max(ts)));
                 }
             }
         }
@@ -109,26 +128,49 @@ mod pg {
         let mut tx = pool.begin().await?;
         let mut removed = 0;
         for table in ROOM_KEYED {
-            let result = sqlx::query(&format!("DELETE FROM {table} WHERE room_id = ANY($1)"))
-                .bind(ids)
-                .execute(&mut *tx)
-                .await?;
+            let result = if table == "account_data" {
+                sqlx::query("DELETE FROM account_data WHERE room_id = ANY($1) AND room_id <> ''")
+                    .bind(ids)
+                    .execute(&mut *tx)
+                    .await?
+            } else {
+                sqlx::query(&format!("DELETE FROM {table} WHERE room_id = ANY($1)"))
+                    .bind(ids)
+                    .execute(&mut *tx)
+                    .await?
+            };
             if table == "rooms" {
                 removed = result.rows_affected();
             }
         }
+        // Queued push and appservice deliveries embed the room ID in their
+        // JSON payload rather than a room_id column; drop them as well.
+        sqlx::query(
+            "DELETE FROM pending_pushes WHERE payload->'notification'->>'room_id' = ANY($1)",
+        )
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM appservice_transactions WHERE payload->'events'->0->>'room_id' = ANY($1)",
+        )
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(removed)
     }
 
     pub async fn delete_orphaned_room_records(pool: &sqlx::PgPool) -> StorageResult<u64> {
         let mut removed = 0;
-        for table in ["event_relations", "room_receipts", "user_room_cursors"] {
-            let result = sqlx::query(&format!(
-                "DELETE FROM {table} WHERE room_id NOT IN (SELECT room_id FROM rooms)"
-            ))
-            .execute(pool)
-            .await?;
+        for table in ROOM_KEYED.iter().filter(|name| **name != "rooms") {
+            let sql = if *table == "account_data" {
+                "DELETE FROM account_data WHERE room_id <> '' AND room_id NOT IN (SELECT room_id FROM rooms)".to_string()
+            } else {
+                // Fixed table names come from the static ROOM_KEYED list.
+                format!("DELETE FROM {table} WHERE room_id NOT IN (SELECT room_id FROM rooms)")
+            };
+            let result = sqlx::query(&sql).execute(pool).await?;
             removed += result.rows_affected();
         }
         Ok(removed)
@@ -152,7 +194,10 @@ mod mongo {
         }
     }
 
-    pub async fn room_activity(db: &Database, created_before_ts: i64) -> StorageResult<Vec<RoomActivity>> {
+    pub async fn room_activity(
+        db: &Database,
+        created_before_ts: i64,
+    ) -> StorageResult<Vec<RoomActivity>> {
         let rooms: Vec<Document> = db
             .collection::<Document>("rooms")
             .find(doc! { "creation_ts": { "$lt": created_before_ts } })
@@ -179,30 +224,41 @@ mod mongo {
             let members: Vec<Document> = db
                 .collection::<Document>("room_members")
                 .find(doc! { "room_id": { "$in": chunk }, "membership": { "$in": ["join", "invite"] } })
-                .projection(doc! { "room_id": 1, "user_id": 1 })
+                .projection(doc! { "room_id": 1, "user_id": 1, "updated_at": 1 })
                 .await?
                 .try_collect()
                 .await?;
             for member in members {
-                if let (Ok(room_id), Ok(user_id)) = (member.get_str("room_id"), member.get_str("user_id")) {
+                if let (Ok(room_id), Ok(user_id)) =
+                    (member.get_str("room_id"), member.get_str("user_id"))
+                {
+                    let updated = member
+                        .get_datetime("updated_at")
+                        .map(|date| date.timestamp_millis())
+                        .ok();
                     if let Some(room) = out.get_mut(room_id) {
                         room.members.push(user_id.to_string());
+                        if let Some(ts) = updated {
+                            room.last_message_ts =
+                                Some(room.last_message_ts.map_or(ts, |current| current.max(ts)));
+                        }
                     }
                 }
             }
             let last: Vec<Document> = db
                 .collection::<Document>("events")
                 .aggregate(vec![
-                    doc! { "$match": { "room_id": { "$in": chunk }, "state_key": Bson::Null } },
+                    doc! { "$match": { "room_id": { "$in": chunk } } },
                     doc! { "$group": { "_id": "$room_id", "last": { "$max": "$origin_server_ts" } } },
                 ])
                 .await?
                 .try_collect()
                 .await?;
             for row in last {
-                if let Ok(room_id) = row.get_str("_id") {
+                if let (Ok(room_id), Some(ts)) = (row.get_str("_id"), as_i64(row.get("last"))) {
                     if let Some(room) = out.get_mut(room_id) {
-                        room.last_message_ts = as_i64(row.get("last"));
+                        room.last_message_ts =
+                            Some(room.last_message_ts.map_or(ts, |current| current.max(ts)));
                     }
                 }
             }
@@ -211,16 +267,84 @@ mod mongo {
     }
 
     pub async fn delete_rooms(db: &Database, ids: &[String]) -> StorageResult<u64> {
+        // MongoDB transactions require a replica set. Try a transaction first
+        // and fall back to sequential deletes on standalone deployments.
+        if let Ok(mut session) = db.client().start_session().await {
+            if session.start_transaction().await.is_ok() {
+                let mut removed = 0;
+                let mut ok = true;
+                for collection in ROOM_KEYED {
+                    let filter = if collection == "account_data" {
+                        doc! { "room_id": { "$in": ids, "$ne": "" } }
+                    } else {
+                        doc! { "room_id": { "$in": ids } }
+                    };
+                    match db
+                        .collection::<Document>(collection)
+                        .delete_many(filter)
+                        .session(&mut session)
+                        .await
+                    {
+                        Ok(result) => {
+                            if collection == "rooms" {
+                                removed = result.deleted_count;
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    match db
+                        .collection::<Document>("pending_pushes")
+                        .delete_many(doc! { "payload.notification.room_id": { "$in": ids } })
+                        .session(&mut session)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(_) => ok = false,
+                    }
+                }
+                if ok {
+                    match db
+                        .collection::<Document>("appservice_transactions")
+                        .delete_many(doc! { "payload.events.room_id": { "$in": ids } })
+                        .session(&mut session)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(_) => ok = false,
+                    }
+                }
+                if ok && session.commit_transaction().await.is_ok() {
+                    return Ok(removed);
+                }
+                let _ = session.abort_transaction().await;
+            }
+        }
         let mut removed = 0;
         for collection in ROOM_KEYED {
+            let filter = if collection == "account_data" {
+                doc! { "room_id": { "$in": ids, "$ne": "" } }
+            } else {
+                doc! { "room_id": { "$in": ids } }
+            };
             let result = db
                 .collection::<Document>(collection)
-                .delete_many(doc! { "room_id": { "$in": ids } })
+                .delete_many(filter)
                 .await?;
             if collection == "rooms" {
                 removed = result.deleted_count;
             }
         }
+        db.collection::<Document>("pending_pushes")
+            .delete_many(doc! { "payload.notification.room_id": { "$in": ids } })
+            .await?;
+        db.collection::<Document>("appservice_transactions")
+            .delete_many(doc! { "payload.events.room_id": { "$in": ids } })
+            .await?;
         Ok(removed)
     }
 
@@ -240,7 +364,7 @@ mod mongo {
                 .await?
                 .into_iter()
                 .filter_map(|value| value.as_str().map(str::to_string))
-                .filter(|room_id| !existing.contains(room_id))
+                .filter(|room_id| !room_id.is_empty() && !existing.contains(room_id))
                 .collect();
             for chunk in orphans.chunks(300) {
                 removed += db

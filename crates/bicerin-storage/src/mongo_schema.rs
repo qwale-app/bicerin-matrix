@@ -11,11 +11,21 @@ pub async fn ensure_indexes(db: &Database) -> StorageResult<()> {
     unique(db, "users", doc! { "user_id": 1 }).await?;
     unique(db, "devices", doc! { "user_id": 1, "device_id": 1 }).await?;
     unique(db, "access_tokens", doc! { "token_hash": 1 }).await?;
+    index(db, "access_tokens", doc! { "user_id": 1, "device_id": 1 }).await?;
+    unique(db, "refresh_tokens", doc! { "token_hash": 1 }).await?;
+    index(db, "refresh_tokens", doc! { "user_id": 1, "device_id": 1 }).await?;
 
     unique(db, "rooms", doc! { "room_id": 1 }).await?;
+    index(db, "rooms", doc! { "visibility": 1, "creation_ts": -1 }).await?;
     unique(db, "room_members", doc! { "room_id": 1, "user_id": 1 }).await?;
     index(db, "room_members", doc! { "user_id": 1, "membership": 1 }).await?;
-    index(db, "room_members", doc! { "room_id": 1, "membership": 1, "user_id": 1 }).await?;
+    index(
+        db,
+        "room_members",
+        doc! { "room_id": 1, "membership": 1, "user_id": 1 },
+    )
+    .await?;
+    index(db, "room_members", doc! { "updated_at": 1 }).await?;
     unique(
         db,
         "room_state",
@@ -25,9 +35,24 @@ pub async fn ensure_indexes(db: &Database) -> StorageResult<()> {
     unique(db, "room_aliases", doc! { "alias": 1 }).await?;
     index(db, "room_aliases", doc! { "room_id": 1 }).await?;
     unique(db, "user_presence", doc! { "user_id": 1 }).await?;
-    unique(db, "pushers", doc! { "user_id": 1, "pushkey": 1, "app_id": 1 }).await?;
-    unique(db, "push_rule_overrides", doc! { "user_id": 1, "rule_id": 1 }).await?;
-    unique(db, "push_rules", doc! { "user_id": 1, "kind": 1, "rule_id": 1 }).await?;
+    unique(
+        db,
+        "pushers",
+        doc! { "user_id": 1, "pushkey": 1, "app_id": 1 },
+    )
+    .await?;
+    unique(
+        db,
+        "push_rule_overrides",
+        doc! { "user_id": 1, "rule_id": 1 },
+    )
+    .await?;
+    unique(
+        db,
+        "push_rules",
+        doc! { "user_id": 1, "kind": 1, "rule_id": 1 },
+    )
+    .await?;
     unique(db, "pending_pushes", doc! { "id": 1 }).await?;
     index(
         db,
@@ -38,8 +63,16 @@ pub async fn ensure_indexes(db: &Database) -> StorageResult<()> {
 
     unique(db, "events", doc! { "event_id": 1 }).await?;
     index(db, "events", doc! { "room_id": 1, "stream_id": 1 }).await?;
+    index(
+        db,
+        "events",
+        doc! { "room_id": 1, "event_type": 1, "stream_id": 1 },
+    )
+    .await?;
     index(db, "events", doc! { "stream_id": 1 }).await?;
     index(db, "events", doc! { "sender": 1, "stream_id": 1 }).await?;
+    index(db, "events", doc! { "state_key": 1, "origin_server_ts": 1 }).await?;
+    index(db, "events", doc! { "origin_server_ts": 1 }).await?;
 
     unique(
         db,
@@ -48,6 +81,7 @@ pub async fn ensure_indexes(db: &Database) -> StorageResult<()> {
     )
     .await?;
     index(db, "event_relations", doc! { "parent_event_id": 1 }).await?;
+    index(db, "event_relations", doc! { "child_event_id": 1 }).await?;
 
     unique(db, "user_room_cursors", doc! { "user_id": 1, "room_id": 1 }).await?;
 
@@ -93,15 +127,29 @@ pub async fn ensure_indexes(db: &Database) -> StorageResult<()> {
     .await?;
     unique(
         db,
+        "device_key_changes",
+        doc! { "user_id": 1, "stream_id": 1, "change_type": 1 },
+    )
+    .await?;
+    unique(
+        db,
         "account_data",
         doc! { "user_id": 1, "room_id": 1, "event_type": 1 },
     )
     .await?;
+    index(db, "account_data", doc! { "user_id": 1, "stream_id": 1 }).await?;
+    index(db, "account_data", doc! { "room_id": 1 }).await?;
     unique(db, "to_device_messages", doc! { "message_id": 1 }).await?;
     index(
         db,
         "to_device_messages",
         doc! { "user_id": 1, "device_id": 1, "stream_id": 1 },
+    )
+    .await?;
+    index(
+        db,
+        "to_device_messages",
+        doc! { "user_id": 1, "device_id": 1, "delivered_sync_token": 1 },
     )
     .await?;
     unique(
@@ -130,6 +178,7 @@ pub async fn ensure_indexes(db: &Database) -> StorageResult<()> {
         doc! { "user_id": 1, "version": 1, "room_id": 1 },
     )
     .await?;
+    index(db, "room_key_backup_sessions", doc! { "room_id": 1 }).await?;
 
     unique(
         db,

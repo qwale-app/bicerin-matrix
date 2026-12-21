@@ -1,7 +1,16 @@
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bicerin_http::AppState;
 use clap::Parser;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// Maximum attempts for an appservice transaction before it is dropped.
+const APPSERVICE_MAX_ATTEMPTS: i32 = 20;
+/// How long delivered transaction/push rows are kept before pruning (24 hours).
+const DELIVERED_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Parser)]
 #[command(name = "bicerin-server", about = "Bicerin Matrix homeserver")]
@@ -28,14 +37,97 @@ struct RegistrationFile {
     protocols: Option<serde_yaml::Value>,
 }
 
+fn validate_registration(reg: &RegistrationFile) -> anyhow::Result<()> {
+    if reg.id.trim().is_empty()
+        || reg.id.len() > 255
+        || reg.id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        anyhow::bail!("appservice registration has an invalid id");
+    }
+    if reg.as_token.trim().is_empty() || reg.as_token.chars().any(char::is_control) {
+        anyhow::bail!("appservice {} has an empty or invalid as_token", reg.id);
+    }
+    if reg.hs_token.trim().is_empty() || reg.hs_token.chars().any(char::is_control) {
+        anyhow::bail!("appservice {} has an empty or invalid hs_token", reg.id);
+    }
+    if reg.sender_localpart.trim().is_empty()
+        || reg.sender_localpart.len() > 255
+        || reg
+            .sender_localpart
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ':' || c == '@' || c == '#')
+    {
+        anyhow::bail!("appservice {} has an invalid sender_localpart", reg.id);
+    }
+    let url = url::Url::parse(reg.url.trim())
+        .map_err(|error| anyhow::anyhow!("appservice {} has an invalid url: {error}", reg.id))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        anyhow::bail!(
+            "appservice {} url must be an http(s) URL without credentials",
+            reg.id
+        );
+    }
+
+    let namespaces_value = match &reg.namespaces {
+        serde_yaml::Value::Null => serde_json::json!({}),
+        value => serde_json::to_value(value)?,
+    };
+    let Some(namespaces) = namespaces_value.as_object() else {
+        anyhow::bail!("appservice {} namespaces must be an object", reg.id);
+    };
+    for (kind, entries) in namespaces {
+        if !matches!(kind.as_str(), "users" | "aliases" | "rooms") {
+            continue;
+        }
+        let Some(entries) = entries.as_array() else {
+            anyhow::bail!("appservice {} namespaces.{kind} must be a list", reg.id);
+        };
+        for entry in entries {
+            let Some(pattern) = entry.get("regex").and_then(|value| value.as_str()) else {
+                anyhow::bail!("appservice {} namespace entry is missing regex", reg.id);
+            };
+            if pattern.is_empty() {
+                anyhow::bail!("appservice {} namespace regex is empty", reg.id);
+            }
+            regex::RegexBuilder::new(pattern)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "appservice {} has an invalid namespace regex {:?}: {}",
+                        reg.id,
+                        pattern,
+                        error
+                    )
+                })?;
+            if entry
+                .get("exclusive")
+                .is_some_and(|exclusive| !exclusive.is_boolean() && !exclusive.is_null())
+            {
+                anyhow::bail!(
+                    "appservice {} namespace exclusive field must be a boolean",
+                    reg.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Loads and upserts every `registration.yaml` referenced by
 /// `appservices.registrations` in the config, plus a convenience
 /// comma-separated `BICERIN_APPSERVICE_REGISTRATIONS` env var (the generic
 /// `config` crate doesn't cleanly support `Vec<String>` via env vars).
+/// Returns the set of appservice IDs that are still configured.
 async fn load_appservice_registrations(
     store: &bicerin_storage::Store,
     config: &bicerin_config::BicerinConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashSet<String>> {
     let mut paths = config.appservices.registrations.clone();
     if let Ok(extra) = std::env::var("BICERIN_APPSERVICE_REGISTRATIONS") {
         paths.extend(
@@ -46,21 +138,33 @@ async fn load_appservice_registrations(
         );
     }
 
+    let mut loaded_ids = HashSet::new();
     for path in paths {
         let contents = tokio::fs::read_to_string(&path).await.map_err(|e| {
             anyhow::anyhow!("failed to read appservice registration {}: {}", path, e)
         })?;
-        let reg: RegistrationFile = serde_yaml::from_str(&contents).map_err(|e| {
+        let mut reg: RegistrationFile = serde_yaml::from_str(&contents).map_err(|e| {
             anyhow::anyhow!("failed to parse appservice registration {}: {}", path, e)
         })?;
+        reg.id = reg.id.trim().to_string();
+        reg.url = reg.url.trim().trim_end_matches('/').to_string();
+        validate_registration(&reg)
+            .map_err(|e| anyhow::anyhow!("invalid appservice registration {}: {}", path, e))?;
+        if !loaded_ids.insert(reg.id.clone()) {
+            anyhow::bail!("duplicate appservice id {:?} in registrations", reg.id);
+        }
 
+        let namespaces = match &reg.namespaces {
+            serde_yaml::Value::Null => serde_json::json!({}),
+            value => serde_json::to_value(value)?,
+        };
         let record = bicerin_storage::appservice::AppserviceRecord {
             id: reg.id,
             url: reg.url,
             as_token: reg.as_token,
             hs_token: reg.hs_token,
             sender_localpart: reg.sender_localpart,
-            namespaces: serde_json::to_value(&reg.namespaces).unwrap_or(serde_json::json!({})),
+            namespaces,
             rate_limited: reg.rate_limited,
             protocols: reg
                 .protocols
@@ -72,14 +176,31 @@ async fn load_appservice_registrations(
         bicerin_storage::appservice::upsert_appservice(store, &record).await?;
     }
 
-    Ok(())
+    // Reconcile the datastore with the current registration list: an
+    // appservice that was removed from config must stop being trusted.
+    let existing = bicerin_storage::appservice::list_appservices(store).await?;
+    for existing in existing {
+        if !loaded_ids.contains(&existing.id) {
+            tracing::info!(appservice_id = %existing.id, "removing appservice that is no longer registered");
+            if let Err(error) =
+                bicerin_storage::appservice::delete_appservice(store, &existing.id).await
+            {
+                tracing::warn!(error = %error, appservice_id = %existing.id, "failed to remove stale appservice");
+            }
+        }
+    }
+
+    Ok(loaded_ids)
 }
 
-/// Outbound client for the delivery workers; the timeout keeps one hung
-/// endpoint from stalling every queued delivery behind it.
+/// Outbound client for the delivery workers. Redirects are disabled so a
+/// validated push/appservice URL cannot bounce to an internal address.
 fn delivery_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("bicerin-server/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("failed to build delivery HTTP client")
 }
@@ -87,14 +208,28 @@ fn delivery_client() -> reqwest::Client {
 /// Background loop that delivers queued application-service transactions
 /// (persisted by `bicerin_events::appservice_dispatch`) to each bridge's
 /// `/_matrix/app/v1/transactions/{txnId}` endpoint, retrying with capped
-/// exponential backoff on failure. Never blocks client requests.
-async fn run_appservice_delivery_worker(store: bicerin_storage::Store) {
+/// exponential backoff on failure. Per-appservice ordering is preserved by
+/// stopping at the first failing transaction in the queue.
+async fn run_appservice_delivery_worker(store: bicerin_storage::Store, cancel: CancellationToken) {
     let client = delivery_client();
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut prune_interval = tokio::time::interval(Duration::from_secs(3600));
+    prune_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    prune_interval.tick().await;
 
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => break,
             _ = interval.tick() => {}
+            _ = prune_interval.tick() => {
+                let before = chrono::Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS;
+                match bicerin_storage::appservice::prune_delivered_transactions(&store, before).await {
+                    Ok(removed) if removed > 0 => tracing::info!(removed, "pruned delivered appservice transactions"),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(error = %error, "failed to prune delivered appservice transactions"),
+                }
+                continue;
+            }
             _ = bicerin_events::APPSERVICE_DELIVERY.notified() => {}
         }
 
@@ -122,6 +257,9 @@ async fn run_appservice_delivery_worker(store: bicerin_storage::Store) {
             };
 
             for txn in transactions {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let url = format!(
                     "{}/_matrix/app/v1/transactions/{}",
                     appservice.url.trim_end_matches('/'),
@@ -135,39 +273,73 @@ async fn run_appservice_delivery_worker(store: bicerin_storage::Store) {
                     .send()
                     .await;
 
-                let delivered = matches!(&result, Ok(resp) if resp.status().is_success());
+                match &result {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Err(e) = bicerin_storage::appservice::mark_transaction_delivered(
+                            &store,
+                            &appservice.id,
+                            &txn.transaction_id,
+                        )
+                        .await
+                        {
+                            tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to mark appservice transaction delivered");
+                        }
+                        continue;
+                    }
+                    Ok(resp)
+                        if resp.status().is_client_error()
+                            && resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                    {
+                        tracing::warn!(status = %resp.status(), appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice permanently rejected transaction; dropping it");
+                        if let Err(e) = bicerin_storage::appservice::mark_transaction_delivered(
+                            &store,
+                            &appservice.id,
+                            &txn.transaction_id,
+                        )
+                        .await
+                        {
+                            tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to drop rejected appservice transaction");
+                        }
+                        continue;
+                    }
+                    Ok(resp) => {
+                        tracing::warn!(status = %resp.status(), appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice transaction delivery rejected");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice transaction delivery failed");
+                    }
+                }
 
-                if delivered {
+                let next_attempts = txn.attempts.saturating_add(1);
+                if next_attempts >= APPSERVICE_MAX_ATTEMPTS {
+                    tracing::warn!(appservice_id = %appservice.id, transaction_id = %txn.transaction_id, attempts = next_attempts, "appservice transaction exceeded max attempts; dropping it");
                     if let Err(e) = bicerin_storage::appservice::mark_transaction_delivered(
                         &store,
+                        &appservice.id,
                         &txn.transaction_id,
                     )
                     .await
                     {
-                        tracing::warn!(error = %e, transaction_id = %txn.transaction_id, "failed to mark appservice transaction delivered");
+                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to drop exhausted appservice transaction");
                     }
-                    continue;
+                } else {
+                    // Capped exponential backoff: 2s, 4s, 8s, ... up to 5 minutes.
+                    let backoff_secs = appservice_retry_backoff_secs(txn.attempts);
+                    let next_retry_at =
+                        chrono::Utc::now() + chrono::Duration::seconds(backoff_secs as i64);
+                    if let Err(e) = bicerin_storage::appservice::increment_transaction_attempts(
+                        &store,
+                        &appservice.id,
+                        &txn.transaction_id,
+                        next_retry_at,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to record appservice transaction retry");
+                    }
                 }
-
-                if let Err(e) = &result {
-                    tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice transaction delivery failed");
-                } else if let Ok(resp) = &result {
-                    tracing::warn!(status = %resp.status(), appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice transaction delivery rejected");
-                }
-
-                // Capped exponential backoff: 2s, 4s, 8s, ... up to 5 minutes.
-                let backoff_secs = appservice_retry_backoff_secs(txn.attempts);
-                let next_retry_at =
-                    chrono::Utc::now() + chrono::Duration::seconds(backoff_secs as i64);
-                if let Err(e) = bicerin_storage::appservice::increment_transaction_attempts(
-                    &store,
-                    &txn.transaction_id,
-                    next_retry_at,
-                )
-                .await
-                {
-                    tracing::warn!(error = %e, transaction_id = %txn.transaction_id, "failed to record appservice transaction retry");
-                }
+                // Do not deliver later transactions out of order for this appservice.
+                break;
             }
         }
     }
@@ -180,15 +352,33 @@ fn appservice_retry_backoff_secs(attempts: i32) -> u64 {
 
 /// Delivers queued push notifications (persisted by
 /// `bicerin_events::push_dispatch`) to each pusher's Push Gateway URL,
-/// retrying with the same capped exponential backoff as the appservice
-/// delivery worker. Never blocks client requests.
-async fn run_push_delivery_worker(store: bicerin_storage::Store) {
+/// re-validating the URL (SSRF protection), refusing redirects, and retrying
+/// with capped exponential backoff up to `max_attempts`.
+async fn run_push_delivery_worker(
+    store: bicerin_storage::Store,
+    allow_private_gateways: bool,
+    max_attempts: u32,
+    cancel: CancellationToken,
+) {
     let client = delivery_client();
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut prune_interval = tokio::time::interval(Duration::from_secs(3600));
+    prune_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    prune_interval.tick().await;
 
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => break,
             _ = interval.tick() => {}
+            _ = prune_interval.tick() => {
+                let before = chrono::Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS;
+                match bicerin_storage::push::prune_delivered_pushes(&store, before).await {
+                    Ok(removed) if removed > 0 => tracing::info!(removed, "pruned delivered pushes"),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(error = %error, "failed to prune delivered pushes"),
+                }
+                continue;
+            }
             _ = bicerin_events::PUSH_DELIVERY.notified() => {}
         }
 
@@ -201,26 +391,63 @@ async fn run_push_delivery_worker(store: bicerin_storage::Store) {
         };
 
         for push in pending {
-            let result = client.post(&push.url).json(&push.payload).send().await;
-            let delivered = matches!(&result, Ok(resp) if resp.status().is_success());
-
-            if delivered {
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Err(error) =
+                bicerin_events::push_url::validate_push_url(&push.url, allow_private_gateways).await
+            {
+                tracing::warn!(push_id = %push.id, url = %push.url, error = %error, "dropping queued push whose URL is no longer allowed");
                 if let Err(e) = bicerin_storage::push::mark_push_delivered(&store, &push.id).await {
-                    tracing::warn!(error = %e, push_id = %push.id, "failed to mark push delivered");
+                    tracing::warn!(error = %e, push_id = %push.id, "failed to drop disallowed push");
                 }
                 continue;
             }
 
-            if let Err(e) = &result {
-                tracing::warn!(error = %e, push_id = %push.id, url = %push.url, "push delivery failed");
-            } else if let Ok(resp) = &result {
-                tracing::warn!(status = %resp.status(), push_id = %push.id, url = %push.url, "push delivery rejected");
+            let result = client.post(&push.url).json(&push.payload).send().await;
+            match &result {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Err(e) =
+                        bicerin_storage::push::mark_push_delivered(&store, &push.id).await
+                    {
+                        tracing::warn!(error = %e, push_id = %push.id, "failed to mark push delivered");
+                    }
+                    continue;
+                }
+                Ok(resp)
+                    if resp.status().is_client_error()
+                        && resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    tracing::warn!(status = %resp.status(), push_id = %push.id, url = %push.url, "push gateway permanently rejected push; dropping it");
+                    if let Err(e) =
+                        bicerin_storage::push::mark_push_delivered(&store, &push.id).await
+                    {
+                        tracing::warn!(error = %e, push_id = %push.id, "failed to drop rejected push");
+                    }
+                    continue;
+                }
+                Ok(resp) => {
+                    tracing::warn!(status = %resp.status(), push_id = %push.id, url = %push.url, "push delivery rejected");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, push_id = %push.id, url = %push.url, "push delivery failed");
+                }
+            }
+
+            let next_attempts = push.attempts.saturating_add(1);
+            if max_attempts > 0 && next_attempts as u32 >= max_attempts {
+                tracing::warn!(push_id = %push.id, attempts = next_attempts, max_attempts, "push exceeded max attempts; dropping it");
+                if let Err(e) = bicerin_storage::push::mark_push_delivered(&store, &push.id).await {
+                    tracing::warn!(error = %e, push_id = %push.id, "failed to drop exhausted push");
+                }
+                continue;
             }
 
             let backoff_secs = appservice_retry_backoff_secs(push.attempts);
             let next_retry_at = chrono::Utc::now() + chrono::Duration::seconds(backoff_secs as i64);
             if let Err(e) =
-                bicerin_storage::push::increment_push_attempts(&store, &push.id, next_retry_at).await
+                bicerin_storage::push::increment_push_attempts(&store, &push.id, next_retry_at)
+                    .await
             {
                 tracing::warn!(error = %e, push_id = %push.id, "failed to record push retry");
             }
@@ -228,13 +455,51 @@ async fn run_push_delivery_worker(store: bicerin_storage::Store) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{appservice_retry_backoff_secs, RegistrationFile};
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %error, "failed to install Ctrl+C handler");
+        }
+    };
 
-    #[test]
-    fn standard_appservice_registration_yaml_deserializes() {
-        let registration: RegistrationFile = serde_yaml::from_str(
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    tracing::info!("shutdown signal received; draining connections");
+}
+
+async fn stop_worker(handle: JoinHandle<()>, name: &str) {
+    if tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!(worker = name, "worker did not stop in time");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::{appservice_retry_backoff_secs, validate_registration, RegistrationFile};
+
+    fn registration_yaml(extra: &str) -> RegistrationFile {
+        serde_yaml::from_str(&format!(
             r#"
 id: example-bridge
 url: http://127.0.0.1:29318
@@ -247,16 +512,41 @@ namespaces:
       exclusive: true
 rate_limited: false
 protocols: [example]
-"#,
-        )
-        .expect("valid appservice registration");
+{extra}
+"#
+        ))
+        .expect("valid appservice registration")
+    }
 
+    #[test]
+    fn standard_appservice_registration_yaml_deserializes() {
+        let registration = registration_yaml("");
         assert_eq!(registration.id, "example-bridge");
         assert_eq!(registration.url, "http://127.0.0.1:29318");
         assert_eq!(registration.sender_localpart, "bridgebot");
         assert!(!registration.rate_limited);
         assert!(registration.namespaces["users"].as_sequence().is_some());
         assert!(registration.protocols.is_some());
+        validate_registration(&registration).expect("valid registration");
+    }
+
+    #[test]
+    fn registration_validation_rejects_bad_urls_tokens_and_regex() {
+        let mut reg = registration_yaml("");
+        reg.url = "file:///etc/passwd".into();
+        assert!(validate_registration(&reg).is_err());
+
+        let mut reg = registration_yaml("");
+        reg.as_token = "   ".into();
+        assert!(validate_registration(&reg).is_err());
+
+        let mut reg = registration_yaml("");
+        reg.namespaces = serde_yaml::from_str("users:\n  - regex: \"[unclosed\"\n").unwrap();
+        assert!(validate_registration(&reg).is_err());
+
+        let mut reg = registration_yaml("");
+        reg.url = "http://user:pass@example.org".into();
+        assert!(validate_registration(&reg).is_err());
     }
 
     #[test]
@@ -272,10 +562,13 @@ protocols: [example]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .init();
 
-    let metrics_handle = std::sync::Arc::new(
+    let metrics_handle = Arc::new(
         metrics_exporter_prometheus::PrometheusBuilder::new()
             .install_recorder()
             .map_err(|e| anyhow::anyhow!("failed to install Prometheus recorder: {}", e))?,
@@ -325,7 +618,9 @@ async fn main() -> anyhow::Result<()> {
         .local_path
         .clone()
         .unwrap_or_else(|| "./media".to_string());
-    tokio::fs::create_dir_all(&media_root).await.ok();
+    tokio::fs::create_dir_all(&media_root)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to create media directory {}: {}", media_root, e))?;
     let media = Arc::new(bicerin_media::MediaService::new(
         store.clone(),
         media_root,
@@ -333,21 +628,8 @@ async fn main() -> anyhow::Result<()> {
         config.media.max_upload_size_bytes,
     ));
 
-    tokio::spawn(run_appservice_delivery_worker(store.clone()));
-    tokio::spawn(run_push_delivery_worker(store.clone()));
-    if config.retention.is_enabled() {
-        tracing::info!(retention = ?config.retention, "retention enabled");
-        tokio::spawn(bicerin_events::retention::run_loop(
-            store.clone(),
-            config.server.server_name.clone(),
-            config.retention.clone(),
-        ));
-    }
-
     let rate_limiter = Arc::new(bicerin_http::ratelimit::RateLimiter::new(
-        config.rate_limiting.enabled,
-        config.rate_limiting.general_per_minute,
-        config.rate_limiting.sensitive_per_minute,
+        &config.rate_limiting,
     ));
     let signing_key = Arc::new(
         bicerin_http::server_keys::ServerSigningKey::load_or_generate(
@@ -357,7 +639,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let state = AppState {
-        pool: store,
+        pool: store.clone(),
         auth,
         rooms,
         events,
@@ -375,18 +657,60 @@ async fn main() -> anyhow::Result<()> {
         signing_key,
         metrics_handle,
         admin_api_token: config.admin.api_token.clone(),
+        request_id_header: config.server.request_id_header.clone(),
+        push_allow_private_gateways: config.push.allow_private_gateways,
+        push_max_attempts: config.push.max_attempts,
         registration_nonces: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
 
     let app = bicerin_http::router(state);
-
+    // Bind before spawning background workers so a bind failure exits cleanly.
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
     tracing::info!(addr = %config.server.bind, "listening");
-    axum::serve(
+
+    let cancel = CancellationToken::new();
+    let mut workers: Vec<(&'static str, JoinHandle<()>)> = vec![
+        (
+            "appservice-delivery",
+            tokio::spawn(run_appservice_delivery_worker(
+                store.clone(),
+                cancel.clone(),
+            )),
+        ),
+        (
+            "push-delivery",
+            tokio::spawn(run_push_delivery_worker(
+                store.clone(),
+                config.push.allow_private_gateways,
+                config.push.max_attempts,
+                cancel.clone(),
+            )),
+        ),
+    ];
+    if config.retention.is_enabled() {
+        tracing::info!(retention = ?config.retention, "retention enabled");
+        workers.push((
+            "retention",
+            tokio::spawn(bicerin_events::retention::run_loop(
+                store.clone(),
+                config.server.server_name.clone(),
+                config.retention.clone(),
+            )),
+        ));
+    }
+
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
+
+    cancel.cancel();
+    for (name, handle) in workers {
+        stop_worker(handle, name).await;
+    }
+    serve_result?;
 
     Ok(())
 }

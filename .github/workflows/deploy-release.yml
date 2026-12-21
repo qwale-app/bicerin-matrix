@@ -18,11 +18,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test-build-deploy:
+  test-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     services:
       mongodb:
-        image: mongo:7
+        image: mongo:7.0.14
         ports:
           - 27017:27017
         options: >-
@@ -30,20 +31,33 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
+      postgres:
+        image: postgres:16.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bicerin_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d bicerin_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     env:
       BICERIN_TEST_MONGO_URI: mongodb://127.0.0.1:27017
-      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-      DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
-      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      BICERIN_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bicerin_test
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event.release.tag_name || inputs.release_tag }}
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
 
       - name: Test release source
         run: cargo test --workspace --locked -- --include-ignored
@@ -58,6 +72,37 @@ jobs:
         run: |
           [[ "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]+$ ]] ||
             { echo "Release tag contains unsupported deployment-path characters"; exit 1; }
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bicerin-server-release
+          path: target/release/bicerin-server
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: test-build
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 20
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]+$ ]] ||
+            { echo "Release tag contains unsupported deployment-path characters"; exit 1; }
+
+      - name: Download release binary artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: bicerin-server-release
+          path: target/release
 
       - name: Configure SSH host verification
         shell: bash
@@ -77,29 +122,55 @@ jobs:
       - name: Upload and activate release
         shell: bash
         run: |
-          ssh -i "$HOME/.ssh/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            "bicerin@$DEPLOY_HOST" "mkdir -p /opt/bicerin/releases/$RELEASE_TAG"
-          rsync -az --chmod=F755 -e "ssh -i $HOME/.ssh/id_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+          SSH_OPTS="-i $HOME/.ssh/id_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          ssh $SSH_OPTS "bicerin@$DEPLOY_HOST" "install -d -m 0750 /opt/bicerin/releases/$RELEASE_TAG"
+          rsync -az --chmod=F0755 -e "ssh $SSH_OPTS" \
             target/release/bicerin-server \
             "bicerin@$DEPLOY_HOST:/opt/bicerin/releases/$RELEASE_TAG/bicerin-server"
-          ssh -i "$HOME/.ssh/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            "bicerin@$DEPLOY_HOST" "RELEASE_TAG='$RELEASE_TAG' bash -s" <<'REMOTE_SCRIPT'
+          ssh $SSH_OPTS "bicerin@$DEPLOY_HOST" "RELEASE_TAG='$RELEASE_TAG' bash -s" <<'REMOTE_SCRIPT'
           set -eu
-          ln -sfn "/opt/bicerin/releases/$RELEASE_TAG" /opt/bicerin/current
-          sudo systemctl restart bicerin
+          releases=/opt/bicerin/releases
+          previous="$(readlink -f /opt/bicerin/current 2>/dev/null || true)"
+          if [ "$previous" = "$releases/$RELEASE_TAG" ]; then
+            previous=""
+          fi
 
-          attempt=1
-          while [ "$attempt" -le 30 ]; do
-            if curl --fail --silent --max-time 5 \
-              http://127.0.0.1:8448/_matrix/client/versions >/dev/null; then
-              exit 0
-            fi
+          ln -sfn "$releases/$RELEASE_TAG" /opt/bicerin/current
+          ready=0
+          if sudo systemctl restart bicerin; then
+            attempt=1
+            while [ "$attempt" -le 30 ]; do
+              if curl --fail --silent --max-time 5 \
+                http://127.0.0.1:8448/_bicerin/health >/dev/null; then
+                ready=1
+                break
+              fi
+              if ! sudo systemctl is-active --quiet bicerin; then
+                break
+              fi
+              sleep 2
+              attempt=$((attempt + 1))
+            done
+          fi
 
-            sudo systemctl is-active --quiet bicerin || exit 1
-            sleep 2
-            attempt=$((attempt + 1))
-          done
+          if [ "$ready" -eq 1 ]; then
+            exit 0
+          fi
 
-          echo "Bicerin did not become ready within 60 seconds." >&2
+          echo "Bicerin did not become ready; rolling back." >&2
+          if [ -n "$previous" ] && [ -d "$previous" ]; then
+            ln -sfn "$previous" /opt/bicerin/current
+            sudo systemctl restart bicerin || true
+            rollback_attempt=1
+            while [ "$rollback_attempt" -le 15 ]; do
+              if curl --fail --silent --max-time 5 \
+                http://127.0.0.1:8448/_bicerin/health >/dev/null; then
+                echo "Rolled back to $previous." >&2
+                break
+              fi
+              sleep 2
+              rollback_attempt=$((rollback_attempt + 1))
+            done
+          fi
           exit 1
           REMOTE_SCRIPT

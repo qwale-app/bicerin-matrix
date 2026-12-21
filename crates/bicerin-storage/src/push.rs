@@ -81,6 +81,52 @@ pub async fn list_pushers(store: &Store, user_id: &str) -> StorageResult<Vec<Pus
     }
 }
 
+pub async fn delete_pushers_for_user(store: &Store, user_id: &str) -> StorageResult<()> {
+    match store {
+        Store::Postgres(pool) => {
+            sqlx::query("DELETE FROM pushers WHERE user_id=$1")
+                .bind(user_id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+        Store::Mongo(backend) => {
+            backend
+                .database
+                .collection::<mongodb::bson::Document>("pushers")
+                .delete_many(mongodb::bson::doc! { "user_id": user_id })
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Removes delivered push queue rows older than `before_ts_ms`.
+pub async fn prune_delivered_pushes(store: &Store, before_ts_ms: i64) -> StorageResult<u64> {
+    match store {
+        Store::Postgres(pool) => {
+            let result = sqlx::query(
+                "DELETE FROM pending_pushes WHERE delivered_at IS NOT NULL AND delivered_at < to_timestamp($1::double precision / 1000.0)",
+            )
+            .bind(before_ts_ms)
+            .execute(pool)
+            .await?;
+            Ok(result.rows_affected())
+        }
+        Store::Mongo(backend) => {
+            let before = mongodb::bson::DateTime::from_millis(before_ts_ms);
+            let result = backend
+                .database
+                .collection::<mongodb::bson::Document>("pending_pushes")
+                .delete_many(mongodb::bson::doc! {
+                    "delivered_at": { "$ne": null, "$lt": before }
+                })
+                .await?;
+            Ok(result.deleted_count)
+        }
+    }
+}
+
 pub async fn set_push_rule_enabled(
     store: &Store,
     user_id: &str,
@@ -106,7 +152,9 @@ pub async fn get_push_rule_enabled(
 ) -> StorageResult<Option<bool>> {
     match store {
         Store::Postgres(pool) => pg::get_push_rule_enabled(pool, user_id, rule_id).await,
-        Store::Mongo(backend) => mongo::get_push_rule_enabled(&backend.database, user_id, rule_id).await,
+        Store::Mongo(backend) => {
+            mongo::get_push_rule_enabled(&backend.database, user_id, rule_id).await
+        }
     }
 }
 
@@ -132,14 +180,23 @@ pub async fn get_push_rule(
 ) -> StorageResult<Option<PushRuleRecord>> {
     match store {
         Store::Postgres(pool) => pg::get_push_rule(pool, user_id, kind, rule_id).await,
-        Store::Mongo(backend) => mongo::get_push_rule(&backend.database, user_id, kind, rule_id).await,
+        Store::Mongo(backend) => {
+            mongo::get_push_rule(&backend.database, user_id, kind, rule_id).await
+        }
     }
 }
 
-pub async fn delete_push_rule(store: &Store, user_id: &str, kind: &str, rule_id: &str) -> StorageResult<()> {
+pub async fn delete_push_rule(
+    store: &Store,
+    user_id: &str,
+    kind: &str,
+    rule_id: &str,
+) -> StorageResult<()> {
     match store {
         Store::Postgres(pool) => pg::delete_push_rule(pool, user_id, kind, rule_id).await,
-        Store::Mongo(backend) => mongo::delete_push_rule(&backend.database, user_id, kind, rule_id).await,
+        Store::Mongo(backend) => {
+            mongo::delete_push_rule(&backend.database, user_id, kind, rule_id).await
+        }
     }
 }
 
@@ -150,7 +207,10 @@ pub async fn enqueue_push(store: &Store, record: &PendingPushRecord) -> StorageR
     }
 }
 
-pub async fn get_pending_pushes(store: &Store, limit: i64) -> StorageResult<Vec<PendingPushRecord>> {
+pub async fn get_pending_pushes(
+    store: &Store,
+    limit: i64,
+) -> StorageResult<Vec<PendingPushRecord>> {
     match store {
         Store::Postgres(pool) => pg::get_pending_pushes(pool, limit).await,
         Store::Mongo(backend) => mongo::get_pending_pushes(&backend.database, limit).await,
@@ -201,12 +261,18 @@ mod pg {
         app_id: &str,
     ) -> StorageResult<()> {
         sqlx::query("DELETE FROM pushers WHERE user_id=$1 AND pushkey=$2 AND app_id=$3")
-            .bind(user_id).bind(pushkey).bind(app_id)
-            .execute(pool).await?;
+            .bind(user_id)
+            .bind(pushkey)
+            .bind(app_id)
+            .execute(pool)
+            .await?;
         Ok(())
     }
 
-    pub async fn list_pushers(pool: &sqlx::PgPool, user_id: &str) -> StorageResult<Vec<PusherRecord>> {
+    pub async fn list_pushers(
+        pool: &sqlx::PgPool,
+        user_id: &str,
+    ) -> StorageResult<Vec<PusherRecord>> {
         Ok(sqlx::query_as::<_, PusherRecord>(
             "SELECT user_id,pushkey,app_id,kind,app_display_name,device_display_name,profile_tag,lang,data,created_at FROM pushers WHERE user_id=$1"
         ).bind(user_id).fetch_all(pool).await?)
@@ -233,11 +299,17 @@ mod pg {
         let row: Option<(bool,)> = sqlx::query_as(
             "SELECT enabled FROM push_rule_overrides WHERE user_id=$1 AND rule_id=$2",
         )
-        .bind(user_id).bind(rule_id).fetch_optional(pool).await?;
+        .bind(user_id)
+        .bind(rule_id)
+        .fetch_optional(pool)
+        .await?;
         Ok(row.map(|(enabled,)| enabled))
     }
 
-    pub async fn upsert_push_rule(pool: &sqlx::PgPool, record: &PushRuleRecord) -> StorageResult<()> {
+    pub async fn upsert_push_rule(
+        pool: &sqlx::PgPool,
+        record: &PushRuleRecord,
+    ) -> StorageResult<()> {
         sqlx::query(
             "INSERT INTO push_rules(user_id,kind,rule_id,enabled,conditions,actions,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7) \
              ON CONFLICT(user_id,kind,rule_id) DO UPDATE SET enabled=$4,conditions=$5,actions=$6,updated_at=$7",
@@ -248,25 +320,45 @@ mod pg {
         Ok(())
     }
 
-    pub async fn list_push_rules(pool: &sqlx::PgPool, user_id: &str) -> StorageResult<Vec<PushRuleRecord>> {
+    pub async fn list_push_rules(
+        pool: &sqlx::PgPool,
+        user_id: &str,
+    ) -> StorageResult<Vec<PushRuleRecord>> {
         Ok(sqlx::query_as::<_, PushRuleRecord>(
             "SELECT user_id,kind,rule_id,enabled,conditions,actions,updated_at FROM push_rules WHERE user_id=$1 ORDER BY updated_at DESC",
         ).bind(user_id).fetch_all(pool).await?)
     }
 
-    pub async fn get_push_rule(pool: &sqlx::PgPool, user_id: &str, kind: &str, rule_id: &str) -> StorageResult<Option<PushRuleRecord>> {
+    pub async fn get_push_rule(
+        pool: &sqlx::PgPool,
+        user_id: &str,
+        kind: &str,
+        rule_id: &str,
+    ) -> StorageResult<Option<PushRuleRecord>> {
         Ok(sqlx::query_as::<_, PushRuleRecord>(
             "SELECT user_id,kind,rule_id,enabled,conditions,actions,updated_at FROM push_rules WHERE user_id=$1 AND kind=$2 AND rule_id=$3",
         ).bind(user_id).bind(kind).bind(rule_id).fetch_optional(pool).await?)
     }
 
-    pub async fn delete_push_rule(pool: &sqlx::PgPool, user_id: &str, kind: &str, rule_id: &str) -> StorageResult<()> {
+    pub async fn delete_push_rule(
+        pool: &sqlx::PgPool,
+        user_id: &str,
+        kind: &str,
+        rule_id: &str,
+    ) -> StorageResult<()> {
         sqlx::query("DELETE FROM push_rules WHERE user_id=$1 AND kind=$2 AND rule_id=$3")
-            .bind(user_id).bind(kind).bind(rule_id).execute(pool).await?;
+            .bind(user_id)
+            .bind(kind)
+            .bind(rule_id)
+            .execute(pool)
+            .await?;
         Ok(())
     }
 
-    pub async fn enqueue_push(pool: &sqlx::PgPool, record: &PendingPushRecord) -> StorageResult<()> {
+    pub async fn enqueue_push(
+        pool: &sqlx::PgPool,
+        record: &PendingPushRecord,
+    ) -> StorageResult<()> {
         sqlx::query(
             "INSERT INTO pending_pushes(id,user_id,pushkey,app_id,url,payload,attempts,next_retry_at,delivered_at,created_at) \
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
@@ -290,7 +382,9 @@ mod pg {
 
     pub async fn mark_push_delivered(pool: &sqlx::PgPool, id: &str) -> StorageResult<()> {
         sqlx::query("UPDATE pending_pushes SET delivered_at=NOW() WHERE id=$1")
-            .bind(id).execute(pool).await?;
+            .bind(id)
+            .execute(pool)
+            .await?;
         Ok(())
     }
 
@@ -300,7 +394,10 @@ mod pg {
         next_retry_at: chrono::DateTime<chrono::Utc>,
     ) -> StorageResult<()> {
         sqlx::query("UPDATE pending_pushes SET attempts=attempts+1, next_retry_at=$2 WHERE id=$1")
-            .bind(id).bind(next_retry_at).execute(pool).await?;
+            .bind(id)
+            .bind(next_retry_at)
+            .execute(pool)
+            .await?;
         Ok(())
     }
 }
@@ -389,17 +486,37 @@ mod mongo {
         Ok(())
     }
 
-    pub async fn list_push_rules(db: &Database, user_id: &str) -> StorageResult<Vec<PushRuleRecord>> {
-        let cursor = push_rules(db).find(doc! { "user_id": user_id }).sort(doc! { "updated_at": -1 }).await?;
+    pub async fn list_push_rules(
+        db: &Database,
+        user_id: &str,
+    ) -> StorageResult<Vec<PushRuleRecord>> {
+        let cursor = push_rules(db)
+            .find(doc! { "user_id": user_id })
+            .sort(doc! { "updated_at": -1 })
+            .await?;
         Ok(cursor.try_collect().await?)
     }
 
-    pub async fn get_push_rule(db: &Database, user_id: &str, kind: &str, rule_id: &str) -> StorageResult<Option<PushRuleRecord>> {
-        Ok(push_rules(db).find_one(doc! { "user_id": user_id, "kind": kind, "rule_id": rule_id }).await?)
+    pub async fn get_push_rule(
+        db: &Database,
+        user_id: &str,
+        kind: &str,
+        rule_id: &str,
+    ) -> StorageResult<Option<PushRuleRecord>> {
+        Ok(push_rules(db)
+            .find_one(doc! { "user_id": user_id, "kind": kind, "rule_id": rule_id })
+            .await?)
     }
 
-    pub async fn delete_push_rule(db: &Database, user_id: &str, kind: &str, rule_id: &str) -> StorageResult<()> {
-        push_rules(db).delete_one(doc! { "user_id": user_id, "kind": kind, "rule_id": rule_id }).await?;
+    pub async fn delete_push_rule(
+        db: &Database,
+        user_id: &str,
+        kind: &str,
+        rule_id: &str,
+    ) -> StorageResult<()> {
+        push_rules(db)
+            .delete_one(doc! { "user_id": user_id, "kind": kind, "rule_id": rule_id })
+            .await?;
         Ok(())
     }
 

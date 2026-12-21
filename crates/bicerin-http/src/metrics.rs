@@ -1,7 +1,8 @@
 //! Basic HTTP-level observability: a Prometheus-format `/_bicerin/metrics`
-//! endpoint plus a request-count/duration middleware. Deliberately simple
-//! (no distributed tracing/span export) — see todo.txt for what's left.
+//! endpoint plus a request-count/duration middleware. The metrics endpoint is
+//! admin-protected because it exposes per-route traffic and deployment size.
 
+use crate::extract::AdminAuth;
 use axum::extract::MatchedPath;
 use std::time::Instant;
 
@@ -38,7 +39,11 @@ pub async fn metrics_middleware(
     response
 }
 
+/// Returns Prometheus metrics. Requires the admin API token, just like
+/// `/_bicerin/admin/*`; when no admin token is configured the endpoint is
+/// disabled.
 pub async fn get_metrics(
+    _admin: AdminAuth,
     axum::extract::State(state): axum::extract::State<crate::AppState>,
 ) -> String {
     state.metrics_handle.render()
