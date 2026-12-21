@@ -371,6 +371,16 @@ pub async fn set_user_deactivated(
     }
 }
 
+/// Hard-deletes a user row and every user-keyed record (tokens, devices, crypto,
+/// account data, filters, receipts, cursors, presence, backups, push rules, and
+/// remaining memberships). Returns how many user rows were deleted (0 or 1).
+pub async fn delete_user_completely(store: &Store, user_id: &str) -> StorageResult<u64> {
+    match store {
+        Store::Postgres(pool) => pg::delete_user_completely(pool, user_id).await,
+        Store::Mongo(backend) => mongo::delete_user_completely(&backend.database, user_id).await,
+    }
+}
+
 mod pg {
     use super::{AccessTokenRecord, DeviceRecord, UserRecord};
     use crate::db::{StorageError, StorageResult};
@@ -419,6 +429,44 @@ mod pg {
             return Err(StorageError::NotFound);
         }
         Ok(())
+    }
+
+    pub async fn delete_user_completely(pool: &sqlx::PgPool, user_id: &str) -> StorageResult<u64> {
+        let mut tx = pool.begin().await?;
+        const USER_TABLES: &[&str] = &[
+            "access_tokens",
+            "refresh_tokens",
+            "devices",
+            "device_keys",
+            "one_time_keys",
+            "fallback_keys",
+            "cross_signing_keys",
+            "device_key_changes",
+            "to_device_messages",
+            "pushers",
+            "push_rule_overrides",
+            "push_rules",
+            "user_filters",
+            "account_data",
+            "room_receipts",
+            "user_room_cursors",
+            "user_presence",
+            "room_key_backup_sessions",
+            "room_key_backup_versions",
+            "room_members",
+        ];
+        for table in USER_TABLES {
+            sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1"))
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let result = sqlx::query("DELETE FROM users WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected())
     }
 
     pub async fn create_user(pool: &sqlx::PgPool, user: &UserRecord) -> StorageResult<()> {
@@ -843,5 +891,37 @@ mod mongo {
             return Err(StorageError::NotFound);
         }
         Ok(())
+    }
+
+    pub async fn delete_user_completely(db: &Database, user_id: &str) -> StorageResult<u64> {
+        const USER_COLLECTIONS: &[&str] = &[
+            "access_tokens",
+            "refresh_tokens",
+            "devices",
+            "device_keys",
+            "one_time_keys",
+            "fallback_keys",
+            "cross_signing_keys",
+            "device_key_changes",
+            "to_device_messages",
+            "pushers",
+            "push_rule_overrides",
+            "push_rules",
+            "user_filters",
+            "account_data",
+            "room_receipts",
+            "user_room_cursors",
+            "user_presence",
+            "room_key_backup_sessions",
+            "room_key_backup_versions",
+            "room_members",
+        ];
+        for name in USER_COLLECTIONS {
+            db.collection::<mongodb::bson::Document>(name)
+                .delete_many(doc! { "user_id": user_id })
+                .await?;
+        }
+        let result = users(db).delete_one(doc! { "user_id": user_id }).await?;
+        Ok(result.deleted_count)
     }
 }

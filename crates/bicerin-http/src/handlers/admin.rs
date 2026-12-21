@@ -110,6 +110,40 @@ pub async fn deactivate_user(
     Ok(Json(json!({})))
 }
 
+/// Hard-deletes a user record and all user-keyed data (idempotent). Returns
+/// `{ deleted, rooms }` so callers can also delete any rooms the user belonged to.
+pub async fn delete_user(
+    _admin: AdminAuth,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+) -> BicerinResult<Json<Value>> {
+    let localpart = user_id
+        .strip_prefix('@')
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(&user_id);
+    if crate::util::is_reserved_localpart(localpart) {
+        return Err(BicerinError::MatrixError {
+            errcode: "M_FORBIDDEN".to_string(),
+            error: "The reserved admin service account cannot be deleted.".to_string(),
+        });
+    }
+    let rooms = bicerin_storage::rooms::get_joined_rooms(&state.pool, &user_id)
+        .await
+        .unwrap_or_default();
+    if bicerin_storage::users::get_user(&state.pool, &user_id)
+        .await
+        .is_ok()
+    {
+        super::auth::deactivate_user_and_cleanup(&state, &user_id).await?;
+    }
+    let deleted = bicerin_storage::users::delete_user_completely(&state.pool, &user_id)
+        .await
+        .map_err(|e| BicerinError::Internal(e.to_string()))?;
+    state.auth.invalidate_user_tokens(&user_id);
+    super::websocket::revoke_user(&user_id);
+    Ok(Json(json!({ "deleted": deleted, "rooms": rooms })))
+}
+
 const NONCE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const MAX_NONCES: usize = 10_000;
 

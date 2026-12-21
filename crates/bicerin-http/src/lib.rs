@@ -369,6 +369,10 @@ pub fn router(state: AppState) -> Router {
             post(handlers::admin::deactivate_user),
         )
         .route(
+            "/_bicerin/admin/users/:userId",
+            delete(handlers::admin::delete_user),
+        )
+        .route(
             "/_bicerin/admin/rooms/:roomId",
             delete(handlers::admin::delete_room),
         )
