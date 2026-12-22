@@ -277,7 +277,7 @@ async fn run_appservice_delivery_worker(store: bicerin_storage::Store, cancel: C
             let transactions = match bicerin_storage::appservice::get_pending_transactions(
                 &store,
                 &appservice.id,
-                10,
+                50,
             )
             .await
             {
@@ -288,33 +288,63 @@ async fn run_appservice_delivery_worker(store: bicerin_storage::Store, cancel: C
                 }
             };
 
-            for txn in transactions {
+            // Coalesce consecutive pending transactions into one HTTP PUT (capped at 100 events)
+            // while keeping the first transaction's ID so retries stay idempotent and ordered.
+            let mut offset = 0;
+            while offset < transactions.len() {
                 if cancel.is_cancelled() {
                     return;
                 }
+                let first = &transactions[offset];
+                let mut merged_events: Vec<serde_json::Value> = Vec::new();
+                let mut batch_ids: Vec<String> = Vec::new();
+                while offset < transactions.len() {
+                    let candidate = &transactions[offset];
+                    let events = candidate
+                        .payload
+                        .get("events")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if !batch_ids.is_empty() && merged_events.len() + events.len() > 100 {
+                        break;
+                    }
+                    merged_events.extend(events);
+                    batch_ids.push(candidate.transaction_id.clone());
+                    offset += 1;
+                    if merged_events.len() >= 100 {
+                        break;
+                    }
+                }
+                let txn_id = &first.transaction_id;
+                let payload = if batch_ids.len() == 1 {
+                    first.payload.clone()
+                } else {
+                    serde_json::json!({ "events": merged_events })
+                };
                 let url = format!(
                     "{}/_matrix/app/v1/transactions/{}",
                     appservice.url.trim_end_matches('/'),
-                    txn.transaction_id
+                    txn_id
                 );
 
                 let result = client
                     .put(&url)
                     .bearer_auth(&appservice.hs_token)
-                    .json(&txn.payload)
+                    .json(&payload)
                     .send()
                     .await;
 
                 match &result {
                     Ok(resp) if resp.status().is_success() => {
-                        if let Err(e) = bicerin_storage::appservice::mark_transaction_delivered(
+                        if let Err(e) = bicerin_storage::appservice::mark_transactions_delivered(
                             &store,
                             &appservice.id,
-                            &txn.transaction_id,
+                            &batch_ids,
                         )
                         .await
                         {
-                            tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to mark appservice transaction delivered");
+                            tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn_id, "failed to mark appservice transaction(s) delivered");
                         }
                         continue;
                     }
@@ -322,52 +352,52 @@ async fn run_appservice_delivery_worker(store: bicerin_storage::Store, cancel: C
                         if resp.status().is_client_error()
                             && resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS =>
                     {
-                        tracing::warn!(status = %resp.status(), appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice permanently rejected transaction; dropping it");
-                        if let Err(e) = bicerin_storage::appservice::mark_transaction_delivered(
+                        tracing::warn!(status = %resp.status(), appservice_id = %appservice.id, transaction_id = %txn_id, count = batch_ids.len(), "appservice permanently rejected transaction; dropping it");
+                        if let Err(e) = bicerin_storage::appservice::mark_transactions_delivered(
                             &store,
                             &appservice.id,
-                            &txn.transaction_id,
+                            &batch_ids,
                         )
                         .await
                         {
-                            tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to drop rejected appservice transaction");
+                            tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn_id, "failed to drop rejected appservice transaction(s)");
                         }
                         continue;
                     }
                     Ok(resp) => {
-                        tracing::warn!(status = %resp.status(), appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice transaction delivery rejected");
+                        tracing::warn!(status = %resp.status(), appservice_id = %appservice.id, transaction_id = %txn_id, count = batch_ids.len(), "appservice transaction delivery rejected");
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "appservice transaction delivery failed");
+                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn_id, count = batch_ids.len(), "appservice transaction delivery failed");
                     }
                 }
 
-                let next_attempts = txn.attempts.saturating_add(1);
+                let next_attempts = first.attempts.saturating_add(1);
                 if next_attempts >= APPSERVICE_MAX_ATTEMPTS {
-                    tracing::warn!(appservice_id = %appservice.id, transaction_id = %txn.transaction_id, attempts = next_attempts, "appservice transaction exceeded max attempts; dropping it");
+                    tracing::warn!(appservice_id = %appservice.id, transaction_id = %txn_id, attempts = next_attempts, "appservice transaction exceeded max attempts; dropping it");
                     if let Err(e) = bicerin_storage::appservice::mark_transaction_delivered(
                         &store,
                         &appservice.id,
-                        &txn.transaction_id,
+                        txn_id,
                     )
                     .await
                     {
-                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to drop exhausted appservice transaction");
+                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn_id, "failed to drop exhausted appservice transaction");
                     }
                 } else {
                     // Capped exponential backoff: 2s, 4s, 8s, ... up to 5 minutes.
-                    let backoff_secs = appservice_retry_backoff_secs(txn.attempts);
+                    let backoff_secs = appservice_retry_backoff_secs(first.attempts);
                     let next_retry_at =
                         chrono::Utc::now() + chrono::Duration::seconds(backoff_secs as i64);
                     if let Err(e) = bicerin_storage::appservice::increment_transaction_attempts(
                         &store,
                         &appservice.id,
-                        &txn.transaction_id,
+                        txn_id,
                         next_retry_at,
                     )
                     .await
                     {
-                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn.transaction_id, "failed to record appservice transaction retry");
+                        tracing::warn!(error = %e, appservice_id = %appservice.id, transaction_id = %txn_id, "failed to record appservice transaction retry");
                     }
                 }
                 // Do not deliver later transactions out of order for this appservice.

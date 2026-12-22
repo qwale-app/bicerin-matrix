@@ -161,6 +161,29 @@ pub async fn mark_transaction_delivered(
     }
 }
 
+/// Marks a batch of coalesced appservice transactions delivered in one query.
+pub async fn mark_transactions_delivered(
+    store: &Store,
+    appservice_id: &str,
+    transaction_ids: &[String],
+) -> StorageResult<()> {
+    if transaction_ids.is_empty() {
+        return Ok(());
+    }
+    if transaction_ids.len() == 1 {
+        return mark_transaction_delivered(store, appservice_id, &transaction_ids[0]).await;
+    }
+    match store {
+        Store::Postgres(pool) => {
+            pg::mark_transactions_delivered(pool, appservice_id, transaction_ids).await
+        }
+        Store::Mongo(backend) => {
+            mongo::mark_transactions_delivered(&backend.database, appservice_id, transaction_ids)
+                .await
+        }
+    }
+}
+
 pub async fn increment_transaction_attempts(
     store: &Store,
     appservice_id: &str,
@@ -325,6 +348,21 @@ mod pg {
         )
         .bind(appservice_id)
         .bind(transaction_id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_transactions_delivered(
+        pool: &sqlx::PgPool,
+        appservice_id: &str,
+        transaction_ids: &[String],
+    ) -> StorageResult<()> {
+        sqlx::query(
+            "UPDATE appservice_transactions SET delivered_at = NOW() WHERE appservice_id = $1 AND transaction_id = ANY($2)",
+        )
+        .bind(appservice_id)
+        .bind(transaction_ids)
         .execute(pool)
         .await?;
         Ok(())
@@ -508,6 +546,20 @@ mod mongo {
         appservice_transactions(db)
             .update_one(
                 doc! { "appservice_id": appservice_id, "transaction_id": transaction_id },
+                doc! { "$set": { "delivered_at": chrono::Utc::now() } },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_transactions_delivered(
+        db: &Database,
+        appservice_id: &str,
+        transaction_ids: &[String],
+    ) -> StorageResult<()> {
+        appservice_transactions(db)
+            .update_many(
+                doc! { "appservice_id": appservice_id, "transaction_id": { "$in": transaction_ids } },
                 doc! { "$set": { "delivered_at": chrono::Utc::now() } },
             )
             .await?;

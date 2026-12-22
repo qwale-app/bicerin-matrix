@@ -534,6 +534,7 @@ pub async fn batch_send_events(
         })
         .collect();
 
+    let started = std::time::Instant::now();
     let (event_ids, max_stream_id) = state
         .events
         .send_events_batch(bicerin_events::service::BatchSendParams {
@@ -544,6 +545,10 @@ pub async fn batch_send_events(
             events,
         })
         .await?;
+    metrics::counter!("bicerin_batch_send_requests_total").increment(1);
+    metrics::counter!("bicerin_batch_send_events_total").increment(event_ids.len() as u64);
+    metrics::histogram!("bicerin_batch_send_duration_seconds")
+        .record(started.elapsed().as_secs_f64());
 
     if let Some(stream_id) = max_stream_id {
         state.sync_bus.notify(room_id, stream_id);
